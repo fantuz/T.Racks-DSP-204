@@ -39,7 +39,7 @@ class DeviceProfile {
 
   int? get configSnapshotBytes => configChunkSizes.isEmpty
       ? null
-      : configChunkSizes.fold(0, (total, size) => total + size);
+      : configChunkSizes.fold<int>(0, (total, size) => total + size);
 }
 
 class DeviceProfiles {
