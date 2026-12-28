@@ -34,6 +34,8 @@ DSP 204 safety tests additionally cover:
   checksum-valid frame-shaped subsequence;
 - explicit decoder reset on an awaited-response timeout or reconnect, which is
   the safe recovery boundary for an incomplete false header;
+- correlated keepalive/meter polling with no overlapping request while a reply
+  is pending, including false-header recovery through the same timeout;
 - checksum/framing validation and response correlation, including generic
   `0x01` ACKs for both startup pings and preset operations;
 - explicit DSP204 meter mapping from records 0/1 and 4..7 to its six visible

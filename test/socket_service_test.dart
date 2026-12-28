@@ -4,7 +4,17 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:dsp/devices/t_racks204/protocol.dart';
+import 'package:dsp/devices/t_racks408/services/protocol_frame_decoder.dart';
 import 'package:dsp/devices/t_racks408/services/socket_service.dart';
+
+List<int> response(int command) {
+  final body = [0x01, 0x00, 0x01, command];
+  var checksum = 1;
+  for (final byte in body) {
+    checksum ^= byte;
+  }
+  return [0x10, 0x02, ...body, 0x10, 0x03, checksum];
+}
 
 void main() {
   test('response timeout clears an incomplete false frame', () async {
@@ -36,6 +46,98 @@ void main() {
       await peer.flush();
 
       expect(await received, valid);
+    } finally {
+      await service.disconnect();
+      await peerSubscription.cancel();
+      await peer.close();
+      await serverSubscription.cancel();
+      await server.close();
+    }
+  });
+
+  test('keepalive waits for its correlated response without overlap', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    final service = SocketService()..setRefreshInterval(20);
+
+    await service.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    final decoder = ProtocolFrameDecoder();
+    var keepaliveCount = 0;
+    final firstKeepalive = Completer<void>();
+    final secondKeepalive = Completer<void>();
+    final peerSubscription = peer.listen((bytes) {
+      for (final frame in decoder.add(bytes)) {
+        if (frame[5] != 0x40) continue;
+        keepaliveCount++;
+        if (keepaliveCount == 1) firstKeepalive.complete();
+        if (keepaliveCount == 2) secondKeepalive.complete();
+      }
+    });
+
+    try {
+      service.startQueue(TRacks204Protocol.meters());
+      await firstKeepalive.future.timeout(const Duration(seconds: 1));
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(keepaliveCount, 1);
+
+      peer.add(response(0x2c));
+      await peer.flush();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(keepaliveCount, 1);
+
+      peer.add(response(0x40));
+      await peer.flush();
+      await secondKeepalive.future.timeout(const Duration(seconds: 1));
+      expect(keepaliveCount, 2);
+      service.stopQueue();
+    } finally {
+      await service.disconnect();
+      await peerSubscription.cancel();
+      await peer.close();
+      await serverSubscription.cancel();
+      await server.close();
+    }
+  });
+
+  test('keepalive false header recovers at response timeout', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    final service = SocketService()..setRefreshInterval(20);
+
+    await service.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    final decoder = ProtocolFrameDecoder();
+    var keepaliveCount = 0;
+    final firstKeepalive = Completer<void>();
+    final secondKeepalive = Completer<void>();
+    final peerSubscription = peer.listen((bytes) {
+      for (final frame in decoder.add(bytes)) {
+        if (frame[5] != 0x40) continue;
+        keepaliveCount++;
+        if (keepaliveCount == 1) firstKeepalive.complete();
+        if (keepaliveCount == 2) secondKeepalive.complete();
+      }
+    });
+
+    try {
+      final received = service.dataStream.firstWhere(
+        (frame) => frame.length > 5 && frame[5] == 0x40,
+      ).timeout(const Duration(seconds: 2));
+      service.startQueue(TRacks204Protocol.meters());
+      await firstKeepalive.future.timeout(const Duration(seconds: 1));
+
+      peer.add([0x10, 0x02, 0x01, 0x00, 0xff, 0x40]);
+      await peer.flush();
+      await secondKeepalive.future.timeout(const Duration(seconds: 2));
+
+      final valid = response(0x40);
+      peer.add(valid);
+      await peer.flush();
+      expect(await received, valid);
+      service.stopQueue();
     } finally {
       await service.disconnect();
       await peerSubscription.cancel();

@@ -185,8 +185,7 @@ class SocketService extends ChangeNotifier {
     if (_keepaliveCommand == null) return;
 
     try {
-      _socket!.add(_keepaliveCommand!);
-      _packetsSent++;
+      _sendAwaitedCommand(_keepaliveCommand!, resetKeepaliveCadence: false);
     } catch (e) {
       debugPrint('Keepalive send failed: $e');
       stopQueue();
@@ -201,34 +200,44 @@ class SocketService extends ChangeNotifier {
 
     try {
       final command = _commandQueue.removeAt(0);
-      _socket!.add(command);
-      _packetsSent++;
-      _awaitingResponse = true;
-      _expectedQueueResponseCommand = command.length > 5
-          ? expectedResponseCommand(command[5])
-          : null;
-      _resetKeepaliveTimer();
-      // Safety timeout — if no response within 500ms, unstick the queue
-      _responseTimeout?.cancel();
-      _responseTimeout = Timer(const Duration(milliseconds: 500), () {
-        _responseTimeout = null;
-        if (_awaitingResponse) {
-          debugPrint(
-            'Response timeout — resetting decoder and awaitingResponse',
-          );
-          // The awaited response is abandoned at this explicit timeout. It is
-          // now safe to discard any incomplete declared frame; doing so during
-          // normal stream decoding could mistake payload bytes for a frame.
-          _frameDecoder.reset();
-          _awaitingResponse = false;
-          _expectedQueueResponseCommand = null;
-          _trySendNext();
-        }
-      });
+      _sendAwaitedCommand(command, resetKeepaliveCadence: true);
     } catch (e) {
       debugPrint('Queue send failed: $e');
       stopQueue();
     }
+  }
+
+  void _sendAwaitedCommand(
+    List<int> command, {
+    required bool resetKeepaliveCadence,
+  }) {
+    _socket!.add(command);
+    _packetsSent++;
+    _awaitingResponse = true;
+    _expectedQueueResponseCommand = command.length > 5
+        ? expectedResponseCommand(command[5])
+        : null;
+    if (resetKeepaliveCadence) _resetKeepaliveTimer();
+
+    // Both queued commands and periodic meter reads use one correlated
+    // response window. This suppresses overlapping keepalives and gives a
+    // false incomplete response the same explicit recovery boundary.
+    _responseTimeout?.cancel();
+    _responseTimeout = Timer(const Duration(milliseconds: 500), () {
+      _responseTimeout = null;
+      if (_awaitingResponse) {
+        debugPrint(
+          'Response timeout — resetting decoder and awaitingResponse',
+        );
+        // The awaited response is abandoned at this explicit timeout. It is
+        // now safe to discard any incomplete declared frame; doing so during
+        // normal stream decoding could mistake payload bytes for a frame.
+        _frameDecoder.reset();
+        _awaitingResponse = false;
+        _expectedQueueResponseCommand = null;
+        _trySendNext();
+      }
+    });
   }
 
   @override
