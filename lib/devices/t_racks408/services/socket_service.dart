@@ -149,10 +149,8 @@ class SocketService extends ChangeNotifier {
 
   /// Start the command queue with keepalive
   void startQueue(List<int> keepaliveCommand) {
+    stopQueue();
     _keepaliveCommand = keepaliveCommand;
-    _commandQueue.clear();
-    _awaitingResponse = false;
-    _expectedQueueResponseCommand = null;
     _resetKeepaliveTimer();
   }
 
@@ -166,6 +164,9 @@ class SocketService extends ChangeNotifier {
     _awaitingResponse = false;
     _expectedQueueResponseCommand = null;
     _keepaliveCommand = null;
+    // Stopping the queue explicitly abandons any partial awaited reply. Clear
+    // it before a subsequent direct preset/load/save request can begin.
+    _frameDecoder.reset();
   }
 
   /// Reset the keepalive timer (called after sending a command or receiving data)

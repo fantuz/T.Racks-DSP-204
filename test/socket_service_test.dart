@@ -146,4 +146,54 @@ void main() {
       await server.close();
     }
   });
+
+  test('stopQueue clears a partial keepalive before a direct request', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    final service = SocketService()..setRefreshInterval(20);
+
+    await service.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    final decoder = ProtocolFrameDecoder();
+    final firstKeepalive = Completer<void>();
+    final directRequest = Completer<void>();
+    final peerSubscription = peer.listen((bytes) {
+      for (final frame in decoder.add(bytes)) {
+        if (frame[5] == 0x40 && !firstKeepalive.isCompleted) {
+          firstKeepalive.complete();
+        }
+        if (frame[5] == 0x14 && !directRequest.isCompleted) {
+          directRequest.complete();
+        }
+      }
+    });
+
+    try {
+      final received = service.dataStream.firstWhere(
+        (frame) => frame.length > 5 && frame[5] == 0x14,
+      ).timeout(const Duration(seconds: 2));
+      service.startQueue(TRacks204Protocol.meters());
+      await firstKeepalive.future.timeout(const Duration(seconds: 1));
+
+      peer.add([0x10, 0x02, 0x01, 0x00, 0xff, 0x40]);
+      await peer.flush();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      service.stopQueue();
+      service.send(TRacks204Protocol.activePreset());
+      await directRequest.future.timeout(const Duration(seconds: 1));
+
+      final valid = response(0x14);
+      peer.add(valid);
+      await peer.flush();
+      expect(await received, valid);
+    } finally {
+      await service.disconnect();
+      await peerSubscription.cancel();
+      await peer.close();
+      await serverSubscription.cancel();
+      await server.close();
+    }
+  });
 }
