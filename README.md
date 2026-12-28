@@ -2,7 +2,11 @@
 
 Flutter controller and reverse-engineering workspace for Thomann t.racks DSP processors.
 
-This fork currently targets the **t.racks DSP 408** first. DSP 204 and DSP 206 support is planned through device profiles, but hardware validation has not started yet.
+The application runtime, UI and TCP control path currently support the
+**t.racks DSP 408 only**. A physical DSP 204 has validated the bounded
+read/session protocol described in this repository, but that profile is only a
+foundation: the app cannot put a DSP 204 online yet and its control writes stay
+disabled. DSP 206 support remains planned.
 
 > Warning: this project is still under active testing. Use it carefully, preferably on a muted or non-critical setup. Do not rely on it yet for live sound, production presets, or unattended operation.
 

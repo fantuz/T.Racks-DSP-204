@@ -20,6 +20,16 @@ void main() {
   });
 
   group('DSP 204 bounded read requests', () {
+    List<int> request(int command, [List<int> arguments = const []]) {
+      final payload = [command, ...arguments];
+      final body = [0x00, 0x01, payload.length, ...payload];
+      var checksum = 1;
+      for (final byte in body) {
+        checksum ^= byte;
+      }
+      return [0x10, 0x02, ...body, 0x10, 0x03, checksum];
+    }
+
     test('builds the hardware-verified queries', () {
       expect(TRacks204Protocol.deviceInfo(), [
         0x10,
@@ -36,6 +46,19 @@ void main() {
       expect(TRacks204Protocol.presetOccupancy()[5], 0x22);
       expect(TRacks204Protocol.runtimeStatus()[5], 0x2c);
       expect(TRacks204Protocol.meters()[5], 0x40);
+
+      for (final frame in [
+        TRacks204Protocol.ping(),
+        TRacks204Protocol.deviceInfo(),
+        TRacks204Protocol.activePreset(),
+        TRacks204Protocol.presetOccupancy(),
+        TRacks204Protocol.runtimeStatus(),
+        TRacks204Protocol.presetName(19),
+        TRacks204Protocol.configPage(14),
+        TRacks204Protocol.meters(),
+      ]) {
+        expect(TRacks204Protocol.isReadOnlyRequest(frame), isTrue);
+      }
     });
 
     test('allows only slots 0 through 19', () {
@@ -53,9 +76,42 @@ void main() {
     });
 
     test('does not classify session control as a read', () {
-      expect(TRacks204Protocol.isReadOnlyRequest(TRacks204Protocol.login()), isFalse);
-      expect(TRacks204Protocol.isSafeSessionRequest(TRacks204Protocol.login()), isTrue);
-      expect(TRacks204Protocol.isReadOnlyRequest(TRacks204Protocol.configPage(14)), isTrue);
+      expect(
+        TRacks204Protocol.isReadOnlyRequest(TRacks204Protocol.login()),
+        isFalse,
+      );
+      expect(
+        TRacks204Protocol.isSafeSessionRequest(TRacks204Protocol.login()),
+        isTrue,
+      );
+      expect(
+        TRacks204Protocol.isReadOnlyRequest(TRacks204Protocol.configPage(14)),
+        isTrue,
+      );
+    });
+
+    test('rejects malformed framing, checksum and excess payload', () {
+      final badChecksum = [...TRacks204Protocol.deviceInfo()];
+      badChecksum[badChecksum.length - 1] ^= 0xff;
+      final wrongDirection = request(0x13);
+      wrongDirection[2] = 0x01;
+      var directionChecksum = 1;
+      for (var i = 2; i < wrongDirection.length - 3; i++) {
+        directionChecksum ^= wrongDirection[i];
+      }
+      wrongDirection[wrongDirection.length - 1] = directionChecksum;
+      final trailingByte = [...TRacks204Protocol.deviceInfo(), 0x00];
+
+      expect(TRacks204Protocol.isReadOnlyRequest(badChecksum), isFalse);
+      expect(TRacks204Protocol.isReadOnlyRequest(wrongDirection), isFalse);
+      expect(TRacks204Protocol.isReadOnlyRequest(trailingByte), isFalse);
+      expect(TRacks204Protocol.isReadOnlyRequest(request(0x13, [0])), isFalse);
+    });
+
+    test('rejects validly framed out-of-range reads and write opcodes', () {
+      expect(TRacks204Protocol.isReadOnlyRequest(request(0x27, [15])), isFalse);
+      expect(TRacks204Protocol.isReadOnlyRequest(request(0x29, [20])), isFalse);
+      expect(TRacks204Protocol.isSafeSessionRequest(request(0x34, [0])), isFalse);
     });
   });
 }

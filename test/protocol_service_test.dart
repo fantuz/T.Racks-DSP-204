@@ -38,13 +38,27 @@ void main() {
       expect((message as DeviceInfoMessage).deviceName, 'DSP204 V0104P');
     });
 
-    test('distinguishes active preset, occupancy and runtime status', () {
-      final active = proto.decode(response(0x14, [3]));
+    test('decodes factory and boundary user-preset labels', () {
+      final factory =
+          proto.decode(response(0x14, [0])) as ActivePresetMessage;
+      final firstUser =
+          proto.decode(response(0x14, [1])) as ActivePresetMessage;
+      final lastUser =
+          proto.decode(response(0x14, [20])) as ActivePresetMessage;
+
+      expect(factory.label, 'F00');
+      expect(factory.isFactoryPreset, isTrue);
+      expect(factory.userSlotIndex, isNull);
+      expect(firstUser.label, 'U01');
+      expect(firstUser.userSlotIndex, 0);
+      expect(lastUser.label, 'U20');
+      expect(lastUser.userSlotIndex, 19);
+    });
+
+    test('distinguishes occupancy and runtime status', () {
       final occupancy = proto.decode(response(0x22, List.filled(20, 1)));
       final runtime = proto.decode(response(0x2c, [1, 2, 3, 4, 5, 6]));
 
-      expect(active, isA<ActivePresetMessage>());
-      expect((active as ActivePresetMessage).slot, 3);
       expect(occupancy, isA<PresetOccupancyMessage>());
       expect((occupancy as PresetOccupancyMessage).slotStates.length, 20);
       expect(runtime, isA<RuntimeStatusMessage>());

@@ -40,12 +40,22 @@ class PresetMessage extends ProtocolMessage {
     : super(MessageType.preset, rawData);
 }
 
-/// Active preset slot message (zero based).
+/// Active preset code: 0=F00, 1..20=U01..U20.
 class ActivePresetMessage extends ProtocolMessage {
-  final int slot;
+  final int code;
 
-  ActivePresetMessage(this.slot, List<int> rawData)
+  ActivePresetMessage(this.code, List<int> rawData)
     : super(MessageType.activePreset, rawData);
+
+  bool get isFactoryPreset => code == 0;
+
+  int? get userSlotIndex => code >= 1 && code <= 20 ? code - 1 : null;
+
+  String get label {
+    if (isFactoryPreset) return 'F00';
+    if (userSlotIndex != null) return 'U${code.toString().padLeft(2, '0')}';
+    return 'Unknown (0x${code.toRadixString(16).padLeft(2, '0')})';
+  }
 }
 
 /// Channel config chunk message (cmd 0x24)
@@ -762,7 +772,7 @@ class ProtocolService {
         return DeviceInfoMessage(deviceName, data);
       }
 
-      // Active preset slot (zero based)
+      // Active preset code: 0=F00, 1..20=U01..U20.
       if (cmdByte == 0x14 && dataByte != null) {
         return ActivePresetMessage(dataByte, data);
       }

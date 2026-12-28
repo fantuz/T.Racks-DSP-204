@@ -12,6 +12,10 @@ Highest value remaining work:
 
 ## DSP204 — online-first
 
+The shipped Flutter runtime remains DSP408-only. These completed items are
+protocol foundations; issue #1 remains open until the USB/Web transport makes a
+real DSP 204 reachable online.
+
 - [x] Record a bounded 2x4 hardware profile and read-only command set.
 - [x] Reassemble fragmented/coalesced protocol frames before decoding them.
 - [ ] Connect the Windows USB HID transport to a local HTTP/WebSocket bridge.

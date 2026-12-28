@@ -80,8 +80,7 @@ class DSPInitializer extends ChangeNotifier {
   void markCommandSent(List<int> command) {
     _waitingForResponse = true;
     if (command.length > 5) {
-      final requestCommand = command[5];
-      _expectedResponseCommand = requestCommand == 0x27 ? 0x24 : requestCommand;
+      _expectedResponseCommand = expectedResponseCommand(command[5]);
     } else {
       _expectedResponseCommand = null;
     }
@@ -154,8 +153,8 @@ class DSPInitializer extends ChangeNotifier {
     if (!_waitingForResponse || data.length <= 5 || data[2] != 0x01) {
       return false;
     }
-    if (protocolFooterIndex(data) == null ||
-        data[5] != _expectedResponseCommand) {
+    final expected = _expectedResponseCommand;
+    if (expected == null || !protocolResponseMatches(expected, data)) {
       return false;
     }
     _waitingForResponse = false;

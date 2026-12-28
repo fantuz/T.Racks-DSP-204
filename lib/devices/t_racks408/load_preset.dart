@@ -476,7 +476,7 @@ class ChannelConfigParser {
   /// Build the full command sequence for storing/saving a preset:
   /// 1. Store preset name command (cmd 0x26)
   /// 2. Store to slot command (cmd 0x21)
-  /// 3. Status query (cmd 0x12)
+  /// 3. Ping/ack query (cmd 0x12 -> 0x01)
   static List<List<int>> buildStorePresetSequence(
     int presetIndex,
     String name,

@@ -27,6 +27,7 @@ class SocketService extends ChangeNotifier {
   // Command queue
   final List<List<int>> _commandQueue = [];
   bool _awaitingResponse = false;
+  int? _expectedQueueResponseCommand;
   Timer? _queueTimer;
   Timer? _responseTimeout;
   List<int>? _keepaliveCommand;
@@ -72,12 +73,18 @@ class SocketService extends ChangeNotifier {
           if (data.isNotEmpty) {
             for (final frame in _frameDecoder.add(data)) {
               _packetsReceived++;
-              _awaitingResponse = false;
-              _responseTimeout?.cancel();
-              _responseTimeout = null;
               _dataController.add(frame);
-              // Immediately send next queued command if any.
-              _trySendNext();
+              final expected = _expectedQueueResponseCommand;
+              if (_awaitingResponse &&
+                  expected != null &&
+                  protocolResponseMatches(expected, frame)) {
+                _awaitingResponse = false;
+                _expectedQueueResponseCommand = null;
+                _responseTimeout?.cancel();
+                _responseTimeout = null;
+                // Immediately send next queued command after its own response.
+                _trySendNext();
+              }
             }
           }
         },
@@ -145,6 +152,7 @@ class SocketService extends ChangeNotifier {
     _keepaliveCommand = keepaliveCommand;
     _commandQueue.clear();
     _awaitingResponse = false;
+    _expectedQueueResponseCommand = null;
     _resetKeepaliveTimer();
   }
 
@@ -156,6 +164,7 @@ class SocketService extends ChangeNotifier {
     _responseTimeout = null;
     _commandQueue.clear();
     _awaitingResponse = false;
+    _expectedQueueResponseCommand = null;
     _keepaliveCommand = null;
   }
 
@@ -195,6 +204,9 @@ class SocketService extends ChangeNotifier {
       _socket!.add(command);
       _packetsSent++;
       _awaitingResponse = true;
+      _expectedQueueResponseCommand = command.length > 5
+          ? expectedResponseCommand(command[5])
+          : null;
       _resetKeepaliveTimer();
       // Safety timeout — if no response within 500ms, unstick the queue
       _responseTimeout?.cancel();
@@ -203,6 +215,7 @@ class SocketService extends ChangeNotifier {
         if (_awaitingResponse) {
           debugPrint('Response timeout — resetting awaitingResponse');
           _awaitingResponse = false;
+          _expectedQueueResponseCommand = null;
           _trySendNext();
         }
       });

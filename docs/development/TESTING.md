@@ -27,6 +27,8 @@ DSP 204 safety tests additionally cover:
 - rejection of preset slot 20+ and configuration page 15+;
 - hardware-verified read-only request framing;
 - fragmented, coalesced and noisy TCP stream reassembly;
+- checksum/framing validation and response correlation, including generic
+  `0x01` ACKs for both startup pings and preset operations;
 - correct labels for active preset (`0x14`), occupancy (`0x22`) and
   runtime/lock status (`0x2c`).
 

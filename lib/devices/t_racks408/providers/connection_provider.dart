@@ -6,6 +6,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import '../services/socket_service.dart';
 import '../services/protocol_service.dart';
+import '../services/protocol_frame_decoder.dart';
 import '../device_profile.dart';
 import '../../../initialize.dart';
 import '../load_preset.dart';
@@ -54,6 +55,7 @@ class ConnectionProvider extends ChangeNotifier {
   List<List<int>>? _presetLoadQueue;
   int _presetLoadIndex = 0;
   bool _presetLoadWaiting = false;
+  int? _presetLoadExpectedResponseCommand;
   ChannelConfigParser? _presetConfigParser;
 
   // Connection state
@@ -129,7 +131,14 @@ class ConnectionProvider extends ChangeNotifier {
 
     // Handle preset loading sequence
     if (_presetLoadWaiting && _presetLoadQueue != null) {
+      final expected = _presetLoadExpectedResponseCommand;
+      if (expected == null || !protocolResponseMatches(expected, data)) {
+        _addMessage('Ignored unsolicited frame during preset operation');
+        notifyListeners();
+        return;
+      }
       _presetLoadWaiting = false;
+      _presetLoadExpectedResponseCommand = null;
       _presetConfigParser?.processConfigChunk(data);
       _presetLoadIndex++;
       _addMessage(
@@ -270,6 +279,7 @@ class ConnectionProvider extends ChangeNotifier {
     _presetLoadQueue = ChannelConfigParser.buildLoadPresetSequence(presetIndex);
     _presetLoadIndex = 0;
     _presetLoadWaiting = false;
+    _presetLoadExpectedResponseCommand = null;
     _presetConfigParser = ChannelConfigParser();
 
     // Send first command
@@ -299,6 +309,7 @@ class ConnectionProvider extends ChangeNotifier {
     );
     _presetLoadIndex = 0;
     _presetLoadWaiting = false;
+    _presetLoadExpectedResponseCommand = null;
     _presetConfigParser = null; // No config parsing needed for save
 
     // Send first command
@@ -346,6 +357,9 @@ class ConnectionProvider extends ChangeNotifier {
     try {
       _socketService.send(command);
       _presetLoadWaiting = true;
+      _presetLoadExpectedResponseCommand = command.length > 5
+          ? expectedResponseCommand(command[5])
+          : null;
       _logTx(command);
       notifyListeners();
     } catch (e) {
@@ -422,6 +436,7 @@ class ConnectionProvider extends ChangeNotifier {
     _presetLoadQueue = null;
     _presetLoadIndex = 0;
     _presetLoadWaiting = false;
+    _presetLoadExpectedResponseCommand = null;
     _presetConfigParser = null;
     _isLoading = false;
     notifyListeners();
@@ -565,7 +580,7 @@ class ConnectionProvider extends ChangeNotifier {
       return 'METERS ${parts.isEmpty ? "(silence)" : parts.join(" ")}';
     }
     if (message is ActivePresetMessage) {
-      return 'ACTIVE PRESET: U${(message.slot + 1).toString().padLeft(2, '0')}';
+      return 'ACTIVE PRESET: ${message.label}';
     }
     if (message is PresetOccupancyMessage) {
       return 'PRESET OCCUPANCY: ${message.slotStates.length} slots';
@@ -586,6 +601,8 @@ class ConnectionProvider extends ChangeNotifier {
     final cmdByte = data[5];
 
     switch (cmdByte) {
+      case 0x01:
+        return 'ACK';
       case 0x10: // Handshake
         return 'HANDSHAKE → DSP408';
       case 0x40:

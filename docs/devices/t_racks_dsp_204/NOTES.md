@@ -12,7 +12,7 @@ running `DSP204 V0104P` (USB VID:PID `0168:0821`):
 - framing: `10 02 src dst len payload 10 03 xor`;
 - login `0x10`, logout `0x11`, ping/ack `0x12`;
 - full device/version string `0x13`;
-- active preset slot `0x14`;
+- active preset `0x14`: `0=F00`, `1..20=U01..U20`;
 - 20-slot preset occupancy `0x22`;
 - preset name `0x29`, valid slots `0..19` only;
 - runtime/front-panel lock status `0x2c` (six data bytes, not a preset count);

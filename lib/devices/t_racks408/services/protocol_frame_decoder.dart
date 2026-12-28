@@ -12,6 +12,33 @@ int? protocolFooterIndex(List<int> frame) {
   return footerIndex;
 }
 
+bool protocolChecksumIsValid(List<int> frame) {
+  final footerIndex = protocolFooterIndex(frame);
+  if (footerIndex == null || frame.length != footerIndex + 3) return false;
+
+  var checksum = 1;
+  for (var i = 2; i < footerIndex; i++) {
+    checksum ^= frame[i];
+  }
+  return frame[footerIndex + 2] == checksum;
+}
+
+/// Response opcode used by the firmware for a request opcode.
+///
+/// Reads normally echo their opcode, configuration reads return 0x24, and
+/// ping plus state-changing commands return the generic 0x01 acknowledgement.
+int expectedResponseCommand(int requestCommand) => switch (requestCommand) {
+  0x10 || 0x13 || 0x14 || 0x22 || 0x29 || 0x2c || 0x40 => requestCommand,
+  0x27 => 0x24,
+  _ => 0x01,
+};
+
+bool protocolResponseMatches(int expectedCommand, List<int> response) =>
+    response.length > 5 &&
+    response[2] == 0x01 &&
+    protocolChecksumIsValid(response) &&
+    response[5] == expectedCommand;
+
 /// Reassembles the DSP byte stream into complete protocol frames.
 ///
 /// TCP does not preserve application message boundaries: one callback may

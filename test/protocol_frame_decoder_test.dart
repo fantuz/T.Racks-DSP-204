@@ -43,4 +43,27 @@ void main() {
     expect(protocolFooterIndex(frame), 9);
     expect(decoder.add(frame), [frame]);
   });
+
+  test('matches only the expected response opcode', () {
+    List<int> response(int command) {
+      final body = [0x01, 0x00, 0x01, command];
+      var checksum = 1;
+      for (final byte in body) {
+        checksum ^= byte;
+      }
+      return [0x10, 0x02, ...body, 0x10, 0x03, checksum];
+    }
+
+    expect(expectedResponseCommand(0x12), 0x01);
+    expect(expectedResponseCommand(0x20), 0x01);
+    expect(expectedResponseCommand(0x21), 0x01);
+    expect(expectedResponseCommand(0x26), 0x01);
+    expect(expectedResponseCommand(0x27), 0x24);
+    expect(expectedResponseCommand(0x34), 0x01);
+    expect(protocolResponseMatches(0x01, response(0x40)), isFalse);
+    expect(protocolResponseMatches(0x01, response(0x01)), isTrue);
+    final corruptAck = response(0x01);
+    corruptAck[8] ^= 0xff;
+    expect(protocolResponseMatches(0x01, corruptAck), isFalse);
+  });
 }

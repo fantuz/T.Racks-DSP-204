@@ -1,4 +1,5 @@
 import '../t_racks408/device_profile.dart';
+import '../t_racks408/services/protocol_frame_decoder.dart';
 
 /// Bounded, hardware-verified DSP 204 requests.
 ///
@@ -11,7 +12,7 @@ class TRacks204Protocol {
   static const readOnlyCommandCodes = <int>{
     0x12, // ping/ack
     0x13, // firmware/device version
-    0x14, // active preset slot
+    0x14, // active preset code (0=F00, 1..20=U01..U20)
     0x22, // preset occupancy map
     0x27, // configuration page
     0x29, // preset name
@@ -54,13 +55,37 @@ class TRacks204Protocol {
     return _request(0x27, [page]);
   }
 
-  static bool isReadOnlyRequest(List<int> frame) =>
-      frame.length >= 9 && readOnlyCommandCodes.contains(frame[5]);
+  static bool isReadOnlyRequest(List<int> frame) {
+    if (!_hasValidRequestFrame(frame) ||
+        !readOnlyCommandCodes.contains(frame[5])) {
+      return false;
+    }
 
-  static bool isSafeSessionRequest(List<int> frame) =>
-      frame.length >= 9 &&
-      (readOnlyCommandCodes.contains(frame[5]) ||
-          sessionControlCommandCodes.contains(frame[5]));
+    return switch (frame[5]) {
+      0x27 => frame[4] == 2 && profile.isValidConfigChunk(frame[6]),
+      0x29 => frame[4] == 2 && profile.isValidPresetSlot(frame[6]),
+      _ => frame[4] == 1,
+    };
+  }
+
+  static bool isSafeSessionRequest(List<int> frame) {
+    if (isReadOnlyRequest(frame)) return true;
+    return _hasValidRequestFrame(frame) &&
+        frame[4] == 1 &&
+        sessionControlCommandCodes.contains(frame[5]);
+  }
+
+  static bool _hasValidRequestFrame(List<int> frame) {
+    final footerIndex = protocolFooterIndex(frame);
+    if (footerIndex == null ||
+        frame.length != frame[4] + 8 ||
+        frame[2] != 0x00 ||
+        frame[3] != 0x01) {
+      return false;
+    }
+
+    return protocolChecksumIsValid(frame);
+  }
 
   /// A conservative discovery sequence suitable for a USB-to-web bridge.
   /// Preset names and configuration pages can be requested on demand.
