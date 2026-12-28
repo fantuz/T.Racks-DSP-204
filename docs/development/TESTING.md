@@ -21,6 +21,18 @@ Current protocol tests cover captured commands for:
 - PEQ/HPF/LPF command shapes
 - channel name
 
+DSP 204 safety tests additionally cover:
+
+- the 2x4 profile, 20 preset slots and 15-page/724-byte snapshot bounds;
+- rejection of preset slot 20+ and configuration page 15+;
+- hardware-verified read-only request framing;
+- fragmented, coalesced and noisy TCP stream reassembly;
+- correct labels for active preset (`0x14`), occupancy (`0x22`) and
+  runtime/lock status (`0x2c`).
+
+These tests do not prove USB or native Ethernet availability. Until a transport
+is connected and hardware-validated, DSP 204 parameter writes remain disabled.
+
 ## Hardware checks
 
 Hardware validation must be done with the Windows build, not Flutter Web, because Web cannot open the raw TCP socket used by the DSP.

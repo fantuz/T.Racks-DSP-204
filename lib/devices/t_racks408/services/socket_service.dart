@@ -6,6 +6,7 @@
 import 'dart:io';
 import 'dart:async';
 import 'package:flutter/foundation.dart';
+import 'protocol_frame_decoder.dart';
 
 class SocketService extends ChangeNotifier {
   Socket? _socket;
@@ -13,6 +14,7 @@ class SocketService extends ChangeNotifier {
 
   // Stream controller for incoming data
   final _dataController = StreamController<List<int>>.broadcast();
+  final ProtocolFrameDecoder _frameDecoder = ProtocolFrameDecoder();
 
   // Connection info
   String _host = '';
@@ -62,18 +64,21 @@ class SocketService extends ChangeNotifier {
       _isConnected = true;
       _packetsSent = 0;
       _packetsReceived = 0;
+      _frameDecoder.reset();
 
       // Listen for incoming data
       _socket!.listen(
         (data) {
           if (data.isNotEmpty) {
-            _packetsReceived++;
-            _awaitingResponse = false;
-            _responseTimeout?.cancel();
-            _responseTimeout = null;
-            _dataController.add(data);
-            // Immediately send next queued command if any
-            _trySendNext();
+            for (final frame in _frameDecoder.add(data)) {
+              _packetsReceived++;
+              _awaitingResponse = false;
+              _responseTimeout?.cancel();
+              _responseTimeout = null;
+              _dataController.add(frame);
+              // Immediately send next queued command if any.
+              _trySendNext();
+            }
           }
         },
         onError: (error) {
@@ -104,6 +109,7 @@ class SocketService extends ChangeNotifier {
     _isConnected = false;
     _host = '';
     _port = 0;
+    _frameDecoder.reset();
     notifyListeners();
   }
 

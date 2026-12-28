@@ -1217,8 +1217,8 @@ class DeviceProvider extends ChangeNotifier {
     if (message is PresetMessage) {
       _presets[message.index] = message.name;
       notifyListeners();
-    } else if (message is CurrentPresetMessage) {
-      _currentPreset = message.name;
+    } else if (message is ActivePresetMessage) {
+      _currentPreset = 'U${(message.slot + 1).toString().padLeft(2, '0')}';
       notifyListeners();
     } else if (message is KeepaliveMessage) {
       // Only rebuild if meter levels changed meaningfully (avoid constant redraws)

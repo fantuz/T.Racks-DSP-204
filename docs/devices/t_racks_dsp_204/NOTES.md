@@ -1,6 +1,50 @@
-# Audit dsp-408-ui / piste DSP 204
+# DSP 204 support notes
 
 Date: 2026-06-04
+
+Updated: 2026-12-16
+
+## Hardware-verified baseline
+
+The following read path was verified over USB HID against a physical DSP 204
+running `DSP204 V0104P` (USB VID:PID `0168:0821`):
+
+- framing: `10 02 src dst len payload 10 03 xor`;
+- login `0x10`, logout `0x11`, ping/ack `0x12`;
+- full device/version string `0x13`;
+- active preset slot `0x14`;
+- 20-slot preset occupancy `0x22`;
+- preset name `0x29`, valid slots `0..19` only;
+- runtime/front-panel lock status `0x2c` (six data bytes, not a preset count);
+- configuration request `0x27` / response `0x24`, valid pages `0..14` only;
+- pages `0..13` contain 50 data bytes and page `14` contains 24, for a
+  724-byte snapshot;
+- meter/status command `0x40`: twelve three-byte meter records and a two-byte
+  status word, normally polled about every 300 ms by the official editor.
+
+Meter records 0/1 are Input A/B and records 4..7 are Output 1..4. Records 2/3
+and 8..11 are likely dynamics meters, but those meanings remain provisional.
+The final status word has two observed output flag banks at bits 0..3 and
+8..11; individual meanings still need isolated captures.
+
+Safety boundaries are strict: never request preset slot 20 or later, and never
+request configuration page 15 or later. Firmware analysis shows those values
+do not enter the same bounded read handlers. No DSP 408 configuration layout or
+write command is assumed to be valid for the DSP 204.
+
+## Online-first plan
+
+1. Make the DSP reachable through its working USB connection and a local
+   HTTP/WebSocket bridge. This is independent of the cabinet's faulty Ethernet
+   identity and is the first acceptance target.
+2. Expose device info, active preset, occupancy, runtime state, bounded config
+   snapshots and meters as read-only diagnostics.
+3. Diagnose native Ethernet separately. The observed all-`FF` MAC address is
+   invalid for normal unicast operation; router configuration cannot turn it
+   into a valid source MAC. Do not patch or flash firmware until the origin and
+   storage of the identity are proven and a recovery path exists.
+4. Add parameter writes only after isolated DSP 204 captures and reversible
+   hardware validation. ADAM Controller integration is explicitly deferred.
 
 ## Etat du projet
 
@@ -70,7 +114,7 @@ Le checksum est calcule pour certaines commandes, mais d'autres listes sont ecri
    - `DeviceProtocolProfile`;
    - un parser de config par profil.
 
-4. Capturer le protocole DSP 204:
+4. Capturer les commandes d'ecriture DSP 204 restantes:
    - lancer le logiciel officiel Thomann;
    - capturer handshake, lecture presets, dump config, keepalive, commandes gain/mute/matrix;
    - comparer avec les scripts PCAP presents dans le depot.
@@ -91,4 +135,4 @@ flutter run -d windows
 
 ## Conclusion
 
-Le projet est une bonne base pour piloter le DSP 408, mais le support DSP 204 demande une vraie couche d'abstraction modele/protocole. La premiere etape concrete n'est pas encore de modifier tous les widgets: c'est de capturer ou confirmer les trames du DSP 204 pour eviter d'envoyer des commandes 408 a un appareil 204.
+Le projet est une bonne base pour piloter le DSP 408, mais le support DSP 204 demande une vraie couche d'abstraction modele/protocole. Le chemin de lecture est maintenant confirme; la prochaine etape est un pont USB/Web en lecture seule. Les commandes 408 ne doivent jamais etre envoyees a un 204 sans validation specifique.

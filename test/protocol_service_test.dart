@@ -16,6 +16,42 @@ void main() {
     });
   });
 
+  group('ProtocolService read response labels', () {
+    final proto = ProtocolService();
+
+    List<int> response(int command, List<int> payload) => [
+      0x10,
+      0x02,
+      0x01,
+      0x00,
+      payload.length + 1,
+      command,
+      ...payload,
+      0x10,
+      0x03,
+      0x00,
+    ];
+
+    test('keeps the complete device version string', () {
+      final message = proto.decode(response(0x13, 'DSP204 V0104P'.codeUnits));
+      expect(message, isA<DeviceInfoMessage>());
+      expect((message as DeviceInfoMessage).deviceName, 'DSP204 V0104P');
+    });
+
+    test('distinguishes active preset, occupancy and runtime status', () {
+      final active = proto.decode(response(0x14, [3]));
+      final occupancy = proto.decode(response(0x22, List.filled(20, 1)));
+      final runtime = proto.decode(response(0x2c, [1, 2, 3, 4, 5, 6]));
+
+      expect(active, isA<ActivePresetMessage>());
+      expect((active as ActivePresetMessage).slot, 3);
+      expect(occupancy, isA<PresetOccupancyMessage>());
+      expect((occupancy as PresetOccupancyMessage).slotStates.length, 20);
+      expect(runtime, isA<RuntimeStatusMessage>());
+      expect((runtime as RuntimeStatusMessage).statusBytes, [1, 2, 3, 4, 5, 6]);
+    });
+  });
+
   group('ProtocolService command builders', () {
     final proto = ProtocolService();
 

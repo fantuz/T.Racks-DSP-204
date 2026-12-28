@@ -143,9 +143,13 @@ class ConnectionProvider extends ChangeNotifier {
     }
     // Handle initialization sequence
     else if (_initializer.isWaitingForResponse) {
+      if (!_initializer.processStartupResponse(data)) {
+        _addMessage('Ignored unsolicited frame during initialization');
+        notifyListeners();
+        return;
+      }
       // Pass data to initializer for protocol processing (presets, config chunks)
       _initializer.processProtocolMessage(data);
-      _initializer.processStartupResponse();
       _addMessage(
         'Response received - sending next command (${_initializer.currentIndex}/${_initializer.totalCommands})',
       );
@@ -181,7 +185,7 @@ class ConnectionProvider extends ChangeNotifier {
       // Send handshake
       final handshake = TRacksProto.handshakeCommand;
       _socketService.send(handshake);
-      _initializer.markCommandSent();
+      _initializer.markCommandSent(handshake);
 
       _logTx(handshake);
       notifyListeners();
@@ -249,7 +253,7 @@ class ConnectionProvider extends ChangeNotifier {
   /// Load a preset by index (0-based)
   ///
   /// Stops keepalive, sends the load preset command sequence
-  /// (load cmd + config dump + status queries), then restarts keepalive.
+  /// (load cmd + config dump + ping queries), then restarts keepalive.
   void loadPreset(int presetIndex) {
     if (!_socketService.isConnected || _isLoading) return;
 
@@ -560,8 +564,14 @@ class ConnectionProvider extends ChangeNotifier {
       }
       return 'METERS ${parts.isEmpty ? "(silence)" : parts.join(" ")}';
     }
-    if (message is PresetCountMessage) {
-      return 'PRESET COUNT: ${message.count}';
+    if (message is ActivePresetMessage) {
+      return 'ACTIVE PRESET: U${(message.slot + 1).toString().padLeft(2, '0')}';
+    }
+    if (message is PresetOccupancyMessage) {
+      return 'PRESET OCCUPANCY: ${message.slotStates.length} slots';
+    }
+    if (message is RuntimeStatusMessage) {
+      return 'RUNTIME/LOCK STATUS: ${message.statusBytes.length} bytes';
     }
     // Fallback to generic decode
     return _describePacket(data);
@@ -581,11 +591,15 @@ class ConnectionProvider extends ChangeNotifier {
       case 0x40:
         return 'KEEPALIVE → request meter levels';
       case 0x12:
-        return 'STATUS QUERY → get active preset';
+        return 'PING → request acknowledgement';
       case 0x13:
         return 'GET DEVICE INFO → request device name';
+      case 0x14:
+        return 'GET ACTIVE PRESET → request slot';
+      case 0x22:
+        return 'GET PRESET OCCUPANCY → request slot states';
       case 0x2c:
-        return 'GET PRESET COUNT → request total presets';
+        return 'GET RUNTIME/LOCK STATUS';
       case 0x29:
         if (data.length > 6) {
           final idx = data[6];

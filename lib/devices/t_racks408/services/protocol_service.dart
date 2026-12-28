@@ -6,15 +6,17 @@
 import 'dart:math' as math;
 
 import '../device_profile.dart';
+import 'protocol_frame_decoder.dart';
 
 /// Types of protocol messages
 enum MessageType {
   handshake,
   deviceInfo,
   preset,
-  currentPreset,
+  activePreset,
   channelConfig,
-  presetCount,
+  presetOccupancy,
+  runtimeStatus,
   gain,
   mute,
   keepalive,
@@ -38,12 +40,12 @@ class PresetMessage extends ProtocolMessage {
     : super(MessageType.preset, rawData);
 }
 
-/// Current preset message
-class CurrentPresetMessage extends ProtocolMessage {
-  final String name;
+/// Active preset slot message (zero based).
+class ActivePresetMessage extends ProtocolMessage {
+  final int slot;
 
-  CurrentPresetMessage(this.name, List<int> rawData)
-    : super(MessageType.currentPreset, rawData);
+  ActivePresetMessage(this.slot, List<int> rawData)
+    : super(MessageType.activePreset, rawData);
 }
 
 /// Channel config chunk message (cmd 0x24)
@@ -63,12 +65,21 @@ class DeviceInfoMessage extends ProtocolMessage {
     : super(MessageType.deviceInfo, rawData);
 }
 
-/// Preset count message
-class PresetCountMessage extends ProtocolMessage {
-  final int count;
+/// Per-slot preset occupancy state.
+class PresetOccupancyMessage extends ProtocolMessage {
+  final List<int> slotStates;
 
-  PresetCountMessage(this.count, List<int> rawData)
-    : super(MessageType.presetCount, rawData);
+  PresetOccupancyMessage(this.slotStates, List<int> rawData)
+    : super(MessageType.presetOccupancy, rawData);
+}
+
+/// Runtime and front-panel lock state returned by command 0x2c.
+/// The six bytes are preserved without assigning unverified bit meanings.
+class RuntimeStatusMessage extends ProtocolMessage {
+  final List<int> statusBytes;
+
+  RuntimeStatusMessage(this.statusBytes, List<int> rawData)
+    : super(MessageType.runtimeStatus, rawData);
 }
 
 /// Keepalive/meter message (cmd 0x40 response with profile channel levels)
@@ -728,16 +739,8 @@ class ProtocolService {
     }
 
     try {
-      // Find footer (10 03)
-      int footerIndex = -1;
-      for (int i = 0; i < data.length - 1; i++) {
-        if (data[i] == 0x10 && data[i + 1] == 0x03) {
-          footerIndex = i;
-          break;
-        }
-      }
-
-      if (footerIndex == -1) return null;
+      final footerIndex = protocolFooterIndex(data);
+      if (footerIndex == null) return null;
 
       // Extract command and data payload
       final isResponse = data[2] == 0x01;
@@ -754,9 +757,19 @@ class ProtocolService {
 
       // Device info
       if (cmdByte == 0x13 && data.length > 10) {
-        final nameBytes = data.sublist(7, footerIndex);
+        final nameBytes = data.sublist(6, footerIndex);
         final deviceName = String.fromCharCodes(nameBytes).trim();
         return DeviceInfoMessage(deviceName, data);
+      }
+
+      // Active preset slot (zero based)
+      if (cmdByte == 0x14 && dataByte != null) {
+        return ActivePresetMessage(dataByte, data);
+      }
+
+      // One state byte per preset slot (20 bytes on DSP 204/408)
+      if (cmdByte == 0x22) {
+        return PresetOccupancyMessage(data.sublist(6, footerIndex), data);
       }
 
       // Preset data
@@ -767,10 +780,9 @@ class ProtocolService {
         return PresetMessage(presetNum, presetName, data);
       }
 
-      // Preset count
-      if (cmdByte == 0x2c && data.length > 7) {
-        final count = data[7];
-        return PresetCountMessage(count, data);
+      // Runtime/front-panel lock state. Do not reinterpret it as preset count.
+      if (cmdByte == 0x2c) {
+        return RuntimeStatusMessage(data.sublist(6, footerIndex), data);
       }
 
       // Channel config chunk (cmd 0x24)

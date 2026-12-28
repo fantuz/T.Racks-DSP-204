@@ -6,13 +6,14 @@
 // Preset loading sequence (from PCAP analysis):
 //   1. Send load preset command (cmd 0x20, preset index)
 //   2. Send 29 config dump commands (cmd 0x27, sub-indices 0x00-0x1C)
-//   3. Send 2 status queries (cmd 0x12)
+//   3. Send 2 ping/ack queries (cmd 0x12)
 //   4. Parse 0x24 response chunks to extract channel gains and preset name
 
 import 'package:flutter/foundation.dart';
 
 import 'protocol.dart';
 import 'providers/device_provider.dart';
+import 'services/protocol_frame_decoder.dart';
 import 'services/protocol_service.dart';
 
 /// Parses channel configuration from 0x24 response chunks.
@@ -76,14 +77,8 @@ class ChannelConfigParser {
 
     try {
       // Find footer (10 03)
-      int footerIndex = -1;
-      for (int i = 0; i < data.length - 1; i++) {
-        if (data[i] == 0x10 && data[i + 1] == 0x03) {
-          footerIndex = i;
-          break;
-        }
-      }
-      if (footerIndex == -1) return false;
+      final footerIndex = protocolFooterIndex(data);
+      if (footerIndex == null) return false;
 
       final isResponse = data[2] == 0x01;
       if (!isResponse || data.length <= 7) return false;
@@ -444,7 +439,7 @@ class ChannelConfigParser {
     return [
       buildLoadPresetCommand(presetIndex),
       ...TRacksProto.configDumpCommands,
-      ...TRacksProto.statusQueryCommands,
+      ...TRacksProto.pingCommands,
     ];
   }
 
@@ -489,7 +484,7 @@ class ChannelConfigParser {
     return [
       buildStorePresetNameCommand(name),
       buildStorePresetSlotCommand(presetIndex),
-      ...TRacksProto.statusQueryCommands,
+      ...TRacksProto.pingCommands,
     ];
   }
 }

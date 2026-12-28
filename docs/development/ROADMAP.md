@@ -10,7 +10,17 @@ Highest value remaining work:
 - Finish HPF/LPF bypass semantics with targeted captures.
 - Isolate Link and Copy with smaller captures.
 
-## DSP206 / DSP204
+## DSP204 — online-first
+
+- [x] Record a bounded 2x4 hardware profile and read-only command set.
+- [x] Reassemble fragmented/coalesced protocol frames before decoding them.
+- [ ] Connect the Windows USB HID transport to a local HTTP/WebSocket bridge.
+- [ ] Show device info, active preset, occupancy, runtime state, snapshot and
+  meters without enabling control writes.
+- [ ] Diagnose the invalid all-`FF` Ethernet identity without flashing firmware.
+- [ ] Capture and validate each control write independently before enabling it.
+
+## DSP206
 
 Before coding support:
 - Capture connection and config dump.
