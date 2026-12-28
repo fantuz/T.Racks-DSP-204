@@ -18,6 +18,7 @@ real DSP 204 reachable online.
 
 - [x] Record a bounded 2x4 hardware profile and read-only command set.
 - [x] Reassemble fragmented/coalesced protocol frames before decoding them.
+- [x] Reject checksum-invalid frames and map non-contiguous DSP204 meters.
 - [ ] Connect the Windows USB HID transport to a local HTTP/WebSocket bridge.
 - [ ] Show device info, active preset, occupancy, runtime state, snapshot and
   meters without enabling control writes.

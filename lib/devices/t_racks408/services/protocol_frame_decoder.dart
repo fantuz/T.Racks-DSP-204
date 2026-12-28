@@ -68,13 +68,16 @@ class ProtocolFrameDecoder {
       final frameLength = payloadLength + 8;
       if (_buffer.length < frameLength) break;
 
-      if (protocolFooterIndex(_buffer.sublist(0, frameLength)) == null) {
-        // Invalid candidate: discard only the first byte and resynchronise.
+      final candidate = _buffer.sublist(0, frameLength);
+      if (!protocolChecksumIsValid(candidate)) {
+        // Invalid footer or checksum: discard only the first byte and
+        // resynchronise. A corrupt frame must never reach state or meter
+        // consumers merely because its declared length and footer look valid.
         _buffer.removeAt(0);
         continue;
       }
 
-      frames.add(List<int>.unmodifiable(_buffer.sublist(0, frameLength)));
+      frames.add(List<int>.unmodifiable(candidate));
       _buffer.removeRange(0, frameLength);
     }
 

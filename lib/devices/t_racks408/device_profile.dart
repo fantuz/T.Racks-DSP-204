@@ -8,6 +8,11 @@ class DeviceProfile {
   final int presetCount;
   final int configChunkCount;
   final int meterRecordCount;
+  /// Wire meter-record index for each channel in [allChannels] order.
+  ///
+  /// This is deliberately separate from [channelIndexes]: some devices leave
+  /// dynamics records between their input and output level records.
+  final List<int> meterRecordIndexes;
   final List<int> configChunkSizes;
   final bool controlWritesValidated;
 
@@ -21,6 +26,7 @@ class DeviceProfile {
     required this.presetCount,
     required this.configChunkCount,
     required this.meterRecordCount,
+    required this.meterRecordIndexes,
     this.configChunkSizes = const [],
     this.controlWritesValidated = true,
   });
@@ -31,6 +37,11 @@ class DeviceProfile {
       channelIndexes.map((label, index) => MapEntry(index, label));
 
   int? channelIndex(String label) => channelIndexes[label];
+
+  int? meterRecordIndex(String label) {
+    final channel = allChannels.indexOf(label);
+    return channel < 0 ? null : meterRecordIndexes[channel];
+  }
 
   bool isValidPresetSlot(int slot) => slot >= 0 && slot < presetCount;
 
@@ -75,6 +86,7 @@ class DeviceProfiles {
     presetCount: 20,
     configChunkCount: 29,
     meterRecordCount: 12,
+    meterRecordIndexes: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
   );
 
   /// Hardware-verified read-only shape of the DSP 204 running V1.04P.
@@ -100,6 +112,7 @@ class DeviceProfiles {
     presetCount: 20,
     configChunkCount: 15,
     meterRecordCount: 12,
+    meterRecordIndexes: [0, 1, 4, 5, 6, 7],
     configChunkSizes: [
       50,
       50,

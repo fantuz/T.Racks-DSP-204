@@ -107,6 +107,10 @@ class UnknownMessage extends ProtocolMessage {
 }
 
 class ProtocolService {
+  final DeviceProfile profile;
+
+  ProtocolService({this.profile = DeviceProfiles.dsp408});
+
   /// Decode IEEE 754 half-precision (float16) from 2 bytes in little-endian
   static double decodeFloat16(int low, int high) {
     final value = low | (high << 8);
@@ -137,16 +141,19 @@ class ProtocolService {
 
   /// Parse channel meter levels from keepalive response data
   /// Each channel is 3 bytes: [float16_low, float16_high, peak_byte]
-  static List<double> parseMeterLevels(List<int> data) {
-    final meterCount = DeviceProfiles.dsp408.allChannels.length;
+  static List<double> parseMeterLevels(
+    List<int> data, {
+    DeviceProfile profile = DeviceProfiles.dsp408,
+  }) {
+    final meterCount = profile.meterRecordCount;
     final levels = <double>[];
     // Data starts at byte 6 (after 10 02 01 00 27 40)
     if (data.length < 6 + meterCount * 3) {
-      return List.filled(meterCount, 0.0);
+      return List.filled(profile.allChannels.length, 0.0);
     }
 
-    for (int ch = 0; ch < meterCount; ch++) {
-      final offset = 6 + ch * 3;
+    for (final record in profile.meterRecordIndexes) {
+      final offset = 6 + record * 3;
       final linear = decodeFloat16(data[offset], data[offset + 1]);
       // DSP returns 0xFF 0xFF (NaN) for channels during PEQ recalculation
       levels.add(linear.isFinite ? linear : 0.0);
@@ -750,7 +757,7 @@ class ProtocolService {
 
     try {
       final footerIndex = protocolFooterIndex(data);
-      if (footerIndex == null) return null;
+      if (footerIndex == null || !protocolChecksumIsValid(data)) return null;
 
       // Extract command and data payload
       final isResponse = data[2] == 0x01;
@@ -761,7 +768,7 @@ class ProtocolService {
 
       // Keepalive / meter response
       if (cmdByte == 0x40) {
-        final levels = parseMeterLevels(data);
+        final levels = parseMeterLevels(data, profile: profile);
         return KeepaliveMessage(levels, data);
       }
 

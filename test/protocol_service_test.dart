@@ -19,18 +19,14 @@ void main() {
   group('ProtocolService read response labels', () {
     final proto = ProtocolService();
 
-    List<int> response(int command, List<int> payload) => [
-      0x10,
-      0x02,
-      0x01,
-      0x00,
-      payload.length + 1,
-      command,
-      ...payload,
-      0x10,
-      0x03,
-      0x00,
-    ];
+    List<int> response(int command, List<int> payload) {
+      final body = [0x01, 0x00, payload.length + 1, command, ...payload];
+      var checksum = 1;
+      for (final byte in body) {
+        checksum ^= byte;
+      }
+      return [0x10, 0x02, ...body, 0x10, 0x03, checksum];
+    }
 
     test('keeps the complete device version string', () {
       final message = proto.decode(response(0x13, 'DSP204 V0104P'.codeUnits));
@@ -520,6 +516,33 @@ void main() {
       expect(
         ProtocolService.parseMeterLevels([0x10, 0x02, 0x01, 0x00, 0x01, 0x40]),
         List.filled(DeviceProfiles.dsp408.allChannels.length, 0.0),
+      );
+    });
+
+    test('maps non-contiguous DSP204 records to visible channels', () {
+      final data = List<int>.filled(6 + 12 * 3, 0);
+
+      void setRecord(int record, int halfHigh) {
+        final offset = 6 + record * 3;
+        data[offset] = 0x00;
+        data[offset + 1] = halfHigh;
+      }
+
+      setRecord(0, 0x3c); // In A = 1.0
+      setRecord(1, 0x38); // In B = 0.5
+      setRecord(2, 0x44); // Dynamics record: must not become Out 1.
+      setRecord(3, 0x44); // Dynamics record: must not become Out 2.
+      setRecord(4, 0x40); // Out 1 = 2.0
+      setRecord(5, 0x34); // Out 2 = 0.25
+      setRecord(6, 0x44); // Out 3 = 4.0
+      setRecord(7, 0x30); // Out 4 = 0.125
+
+      expect(
+        ProtocolService.parseMeterLevels(
+          data,
+          profile: DeviceProfiles.dsp204,
+        ),
+        [1.0, 0.5, 2.0, 0.25, 4.0, 0.125],
       );
     });
   });

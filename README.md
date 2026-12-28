@@ -71,7 +71,9 @@ These screenshots are generated from the app without a connected DSP. They do no
 - HPF/LPF output config parsing is intentionally not trusted yet. Commands can be sent, but automatic read-back from the config dump still needs validation.
 - Link and Copy are documented from noisy captures but are not implementation-ready.
 - File import/export, Setting ID/IP, and Lock are not implemented.
-- DSP204 and DSP206 are documentation/scenario targets only for now.
+- DSP204 has a bounded read/session-only protocol foundation, but remains
+  unavailable in the runtime UI; DSP206 is still a documentation/scenario
+  target.
 - Web builds are useful for UI preview, but real DSP control requires a native app because browsers cannot open raw TCP sockets to the DSP.
 
 ## What Is Not Published

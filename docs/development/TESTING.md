@@ -23,17 +23,25 @@ Current protocol tests cover captured commands for:
 
 DSP 204 safety tests additionally cover:
 
-- the 2x4 profile, 20 preset slots and 15-page/724-byte snapshot bounds;
+- the 2x4 profile, 20 preset slots and 15-page/724-byte wire snapshot bounds;
 - rejection of preset slot 20+ and configuration page 15+;
 - hardware-verified read-only request framing;
 - fragmented, coalesced and noisy TCP stream reassembly;
+- decoder-level rejection of checksum-invalid frames before state or meter
+  consumers, including resynchronisation to the next valid frame;
 - checksum/framing validation and response correlation, including generic
   `0x01` ACKs for both startup pings and preset operations;
+- explicit DSP204 meter mapping from records 0/1 and 4..7 to its six visible
+  input/output channels, without exposing the provisional dynamics records;
 - correct labels for active preset (`0x14`), occupancy (`0x22`) and
   runtime/lock status (`0x2c`).
 
 These tests do not prove USB or native Ethernet availability. Until a transport
 is connected and hardware-validated, DSP 204 parameter writes remain disabled.
+
+The separate physical evidence distinguishes a 724-byte wire snapshot from
+714 persistent bytes, 10 runtime bytes and a 26-byte EEPROM-only tail. Those
+measurements document bounds; they do not qualify a write path.
 
 ## Hardware checks
 

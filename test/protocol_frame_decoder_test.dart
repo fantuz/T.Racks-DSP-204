@@ -38,10 +38,23 @@ void main() {
   test('uses the declared length when payload contains a footer byte pair', () {
     final decoder = ProtocolFrameDecoder();
     final body = [0x01, 0x00, 0x04, 0x24, 0x00, 0x10, 0x03];
-    final frame = [0x10, 0x02, ...body, 0x10, 0x03, 0x00];
+    var checksum = 1;
+    for (final byte in body) {
+      checksum ^= byte;
+    }
+    final frame = [0x10, 0x02, ...body, 0x10, 0x03, checksum];
 
     expect(protocolFooterIndex(frame), 9);
     expect(decoder.add(frame), [frame]);
+  });
+
+  test('drops a checksum-invalid frame and resynchronises to the next one', () {
+    final decoder = ProtocolFrameDecoder();
+    final corrupt = [...TRacks204Protocol.runtimeStatus()];
+    corrupt[corrupt.length - 1] ^= 0xff;
+    final valid = TRacks204Protocol.meters();
+
+    expect(decoder.add([...corrupt, ...valid]), [valid]);
   });
 
   test('matches only the expected response opcode', () {

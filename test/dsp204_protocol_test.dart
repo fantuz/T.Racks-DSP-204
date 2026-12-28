@@ -15,6 +15,10 @@ void main() {
       expect(profile.configChunkCount, 15);
       expect(profile.configSnapshotBytes, 724);
       expect(profile.meterRecordCount, 12);
+      expect(profile.meterRecordIndexes, [0, 1, 4, 5, 6, 7]);
+      expect(profile.meterRecordIndex('In A'), 0);
+      expect(profile.meterRecordIndex('Out 1'), 4);
+      expect(profile.meterRecordIndex('Out 4'), 7);
       expect(profile.controlWritesValidated, isFalse);
     });
   });

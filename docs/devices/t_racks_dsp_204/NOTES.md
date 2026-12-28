@@ -2,7 +2,7 @@
 
 Date: 2026-06-04
 
-Updated: 2026-12-16
+Updated: 2026-12-28
 
 ## Hardware-verified baseline
 
@@ -18,7 +18,7 @@ running `DSP204 V0104P` (USB VID:PID `0168:0821`):
 - runtime/front-panel lock status `0x2c` (six data bytes, not a preset count);
 - configuration request `0x27` / response `0x24`, valid pages `0..14` only;
 - pages `0..13` contain 50 data bytes and page `14` contains 24, for a
-  724-byte snapshot;
+  724-byte **wire response snapshot**;
 - meter/status command `0x40`: twelve three-byte meter records and a two-byte
   status word, normally polled about every 300 ms by the official editor.
 
@@ -26,6 +26,35 @@ Meter records 0/1 are Input A/B and records 4..7 are Output 1..4. Records 2/3
 and 8..11 are likely dynamics meters, but those meanings remain provisional.
 The final status word has two observed output flag banks at bits 0..3 and
 8..11; individual meanings still need isolated captures.
+
+The meter layout is not sequential channel order: Input A/B use records 0/1
+and Output 1..4 use records 4..7. A DSP 204 profile must map those records
+explicitly. Treating records 2/3 as outputs would display dynamics data under
+the wrong labels.
+
+## EEPROM, lock and Ethernet evidence
+
+A bounded read-only sweep of F00, U01..U20 and the live record established that
+the 724-byte wire snapshot is not the complete persistent-record layout:
+
+- bytes `0..713`: persistent configuration (714 bytes);
+- bytes `714..723`: transient/runtime portion returned on the wire;
+- bytes `724..749`: EEPROM-only spare or stale tail (26 bytes).
+
+No invariant six-byte identity appeared in the tails of all 21 stored records.
+Most unused tails are `FF`, while U01 and the live record contain isolated
+residue. This rules out treating an arbitrary six-byte `FF` run as a MAC
+address. The observed Ethernet source remains the invalid
+`FF:FF:FF:FF:FF:FF`, so the leading hypothesis is separate Ethernet-module
+NVRAM/provisioning rather than the main DSP preset EEPROM. VLAN, gateway, DHCP
+and address reservations cannot make that source identity valid.
+
+Read-only login, status and page reads work with no user password configured.
+A guarded physical cycle using the documented default `1234` locked and then
+unlocked the front panel, after preauthentication and final reconnect checks.
+PTS stayed disabled with its count unchanged. The unit finished unlocked. This
+proves the ordinary lock path only; it does not authorize EEPROM, PTS, preset
+or parameter writes in this project.
 
 Safety boundaries are strict: never request preset slot 20 or later, and never
 request configuration page 15 or later. Firmware analysis shows those values
