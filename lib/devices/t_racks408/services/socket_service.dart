@@ -30,6 +30,7 @@ class SocketService extends ChangeNotifier {
   int? _expectedQueueResponseCommand;
   Timer? _queueTimer;
   Timer? _responseTimeout;
+  VoidCallback? _responseTimeoutCallback;
   List<int>? _keepaliveCommand;
 
   // Refresh interval (keepalive polling rate)
@@ -80,6 +81,7 @@ class SocketService extends ChangeNotifier {
                   protocolResponseMatches(expected, frame)) {
                 _awaitingResponse = false;
                 _expectedQueueResponseCommand = null;
+                _responseTimeoutCallback = null;
                 _responseTimeout?.cancel();
                 _responseTimeout = null;
                 // Immediately send next queued command after its own response.
@@ -120,14 +122,19 @@ class SocketService extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Send command to server (direct send, bypasses queue)
-  void send(List<int> command) {
+  /// Send one direct command and wait for its correlated response.
+  ///
+  /// Startup and preset/config sequences use this outside the queue. They
+  /// still require the same bounded recovery window as queued reads.
+  void send(List<int> command, {VoidCallback? onTimeout}) {
     if (_socket == null || !_isConnected) {
       throw StateError('Socket is not connected');
     }
-
-    _socket!.add(command);
-    _packetsSent++;
+    _sendAwaitedCommand(
+      command,
+      resetKeepaliveCadence: false,
+      onTimeout: onTimeout,
+    );
   }
 
   /// Enqueue a single command and send immediately if possible
@@ -160,6 +167,7 @@ class SocketService extends ChangeNotifier {
     _queueTimer = null;
     _responseTimeout?.cancel();
     _responseTimeout = null;
+    _responseTimeoutCallback = null;
     _commandQueue.clear();
     _awaitingResponse = false;
     _expectedQueueResponseCommand = null;
@@ -211,13 +219,18 @@ class SocketService extends ChangeNotifier {
   void _sendAwaitedCommand(
     List<int> command, {
     required bool resetKeepaliveCadence,
+    VoidCallback? onTimeout,
   }) {
+    if (_awaitingResponse) {
+      throw StateError('A DSP response is already pending');
+    }
     _socket!.add(command);
     _packetsSent++;
     _awaitingResponse = true;
     _expectedQueueResponseCommand = command.length > 5
         ? expectedResponseCommand(command[5])
         : null;
+    _responseTimeoutCallback = onTimeout;
     if (resetKeepaliveCadence) _resetKeepaliveTimer();
 
     // Both queued commands and periodic meter reads use one correlated
@@ -236,7 +249,10 @@ class SocketService extends ChangeNotifier {
         _frameDecoder.reset();
         _awaitingResponse = false;
         _expectedQueueResponseCommand = null;
+        final timeoutCallback = _responseTimeoutCallback;
+        _responseTimeoutCallback = null;
         _trySendNext();
+        timeoutCallback?.call();
       }
     });
   }

@@ -193,7 +193,10 @@ class ConnectionProvider extends ChangeNotifier {
 
       // Send handshake
       final handshake = TRacksProto.handshakeCommand;
-      _socketService.send(handshake);
+      _socketService.send(
+        handshake,
+        onTimeout: _handleInitializationResponseTimeout,
+      );
       _initializer.markCommandSent(handshake);
 
       _logTx(handshake);
@@ -222,7 +225,10 @@ class ConnectionProvider extends ChangeNotifier {
       isSocketAvailable: () => _socketService.isConnected,
       sendToSocket: (command) {
         try {
-          _socketService.send(command);
+          _socketService.send(
+            command,
+            onTimeout: _handleInitializationResponseTimeout,
+          );
           _logTx(command);
           notifyListeners();
         } catch (e) {
@@ -355,7 +361,10 @@ class ConnectionProvider extends ChangeNotifier {
     // Send the next command
     final command = _presetLoadQueue![_presetLoadIndex];
     try {
-      _socketService.send(command);
+      _socketService.send(
+        command,
+        onTimeout: _handlePresetResponseTimeout,
+      );
       _presetLoadWaiting = true;
       _presetLoadExpectedResponseCommand = command.length > 5
           ? expectedResponseCommand(command[5])
@@ -366,6 +375,26 @@ class ConnectionProvider extends ChangeNotifier {
       _addMessage('DEBUG: Preset load send error: $e');
       _finishPresetLoad();
     }
+  }
+
+  void _handleInitializationResponseTimeout() {
+    if (!_isLoading || !_initializer.isWaitingForResponse) return;
+    unawaited(_abortInitializationAfterTimeout());
+  }
+
+  Future<void> _abortInitializationAfterTimeout() async {
+    _addMessage('Initialization failed: response timeout');
+    await _socketService.disconnect();
+    _initializer.reset();
+    _isLoading = false;
+    _connectionStatus = 'Initialization failed: response timeout';
+    notifyListeners();
+  }
+
+  void _handlePresetResponseTimeout() {
+    if (!_presetLoadWaiting || _presetLoadQueue == null) return;
+    _addMessage('Preset operation failed: response timeout');
+    _finishPresetLoad();
   }
 
   void _applyParsedConfig({

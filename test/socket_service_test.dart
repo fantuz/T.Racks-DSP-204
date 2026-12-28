@@ -196,4 +196,89 @@ void main() {
       await server.close();
     }
   });
+
+  test('direct config read ignores unrelated response and accepts 0x24', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    final service = SocketService();
+
+    await service.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    final decoder = ProtocolFrameDecoder();
+    final requestSeen = Completer<void>();
+    final peerSubscription = peer.listen((bytes) {
+      for (final frame in decoder.add(bytes)) {
+        if (frame[5] == 0x27 && !requestSeen.isCompleted) {
+          requestSeen.complete();
+        }
+      }
+    });
+    var timeoutCount = 0;
+
+    try {
+      final configResponse = service.dataStream.firstWhere(
+        (frame) => frame.length > 5 && frame[5] == 0x24,
+      ).timeout(const Duration(seconds: 2));
+      service.send(
+        TRacks204Protocol.configPage(0),
+        onTimeout: () => timeoutCount++,
+      );
+      await requestSeen.future.timeout(const Duration(seconds: 1));
+
+      peer.add(response(0x40));
+      await peer.flush();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(timeoutCount, 0);
+
+      final valid = response(0x24);
+      peer.add(valid);
+      await peer.flush();
+      expect(await configResponse, valid);
+      await Future<void>.delayed(const Duration(milliseconds: 550));
+      expect(timeoutCount, 0);
+    } finally {
+      await service.disconnect();
+      await peerSubscription.cancel();
+      await peer.close();
+      await serverSubscription.cancel();
+      await server.close();
+    }
+  });
+
+  test('disconnect cancels a direct response timeout callback', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    final service = SocketService();
+
+    await service.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    final decoder = ProtocolFrameDecoder();
+    final requestSeen = Completer<void>();
+    final peerSubscription = peer.listen((bytes) {
+      for (final frame in decoder.add(bytes)) {
+        if (frame[5] == 0x13 && !requestSeen.isCompleted) {
+          requestSeen.complete();
+        }
+      }
+    });
+    var timeoutCount = 0;
+
+    try {
+      service.send(
+        TRacks204Protocol.deviceInfo(),
+        onTimeout: () => timeoutCount++,
+      );
+      await requestSeen.future.timeout(const Duration(seconds: 1));
+      await service.disconnect();
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(timeoutCount, 0);
+    } finally {
+      await peerSubscription.cancel();
+      await peer.close();
+      await serverSubscription.cancel();
+      await server.close();
+    }
+  });
 }

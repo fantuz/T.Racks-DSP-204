@@ -38,6 +38,9 @@ DSP 204 safety tests additionally cover:
   is pending, including false-header recovery through the same timeout;
 - decoder reset when polling is explicitly stopped, before a subsequent direct
   preset/load/save request can receive its response;
+- one correlated timeout window for direct startup and preset/config reads,
+  including `0x27` request to `0x24` response mapping, unrelated-frame
+  rejection, defined initialization/preset failure and disconnect cancellation;
 - checksum/framing validation and response correlation, including generic
   `0x01` ACKs for both startup pings and preset operations;
 - explicit DSP204 meter mapping from records 0/1 and 4..7 to its six visible
