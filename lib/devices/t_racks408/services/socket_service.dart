@@ -94,6 +94,11 @@ class SocketService extends ChangeNotifier {
             if (batchMatchedExpected &&
                 _awaitingResponse &&
                 _expectedQueueResponseCommand == expectedAtBatchStart) {
+              // Complete frames from this callback were already delivered.
+              // Any incomplete decoder residue necessarily predates the next
+              // command, so it cannot be that command's response. Drop it
+              // before opening the next response window.
+              _frameDecoder.reset();
               _awaitingResponse = false;
               _expectedQueueResponseCommand = null;
               _responseTimeoutCallback = null;

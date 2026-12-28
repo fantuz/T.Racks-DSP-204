@@ -45,6 +45,9 @@ DSP 204 safety tests additionally cover:
 - batch-stable response correlation: coalesced stale ACKs are classified
   against the response window present at callback entry and cannot release a
   command sent only after that decoded batch;
+- incomplete decoder residue is discarded at every matched response boundary,
+  so a stale ACK prefix and delayed suffix cannot cross into the next queued or
+  direct response window;
 - checksum/framing validation and response correlation, including generic
   `0x01` ACKs for both startup pings and preset operations;
 - explicit DSP204 meter mapping from records 0/1 and 4..7 to its six visible
