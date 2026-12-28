@@ -57,6 +57,14 @@ void main() {
     expect(decoder.add([...corrupt, ...valid]), [valid]);
   });
 
+  test('does not let an incomplete false header pin a later valid frame', () {
+    final decoder = ProtocolFrameDecoder();
+    final valid = TRacks204Protocol.deviceInfo();
+    final falseHeader = [0x10, 0x02, 0x00, 0x01, 0xff, 0x99, 0x98];
+
+    expect(decoder.add([...falseHeader, ...valid]), [valid]);
+  });
+
   test('matches only the expected response opcode', () {
     List<int> response(int command) {
       final body = [0x01, 0x00, 0x01, command];

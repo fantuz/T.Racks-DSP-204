@@ -60,6 +60,13 @@ void main() {
       expect(runtime, isA<RuntimeStatusMessage>());
       expect((runtime as RuntimeStatusMessage).statusBytes, [1, 2, 3, 4, 5, 6]);
     });
+
+    test('rejects a checksum-invalid response when decoded directly', () {
+      final corrupt = response(0x14, [1]);
+      corrupt[corrupt.length - 1] ^= 0xff;
+
+      expect(proto.decode(corrupt), isNull);
+    });
   });
 
   group('ProtocolService command builders', () {
