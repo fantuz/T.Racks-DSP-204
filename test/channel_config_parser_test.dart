@@ -7,6 +7,10 @@ void main() {
     () {
       final parser = ChannelConfigParser();
       final stream = List<int>.filled(1448, 0);
+      // A footer byte pair is valid payload data; framing must use the
+      // declared payload length instead of stopping at this sequence.
+      stream[0] = 0x10;
+      stream[1] = 0x03;
 
       final offsets = {
         'InA': 16,
@@ -87,19 +91,27 @@ void main() {
   );
 }
 
-List<int> _frame(int index, List<int> chunk) => [
-  0x10,
-  0x02,
-  0x01,
-  0x00,
-  chunk.length + 1,
-  0x24,
-  index,
-  ...chunk,
-  0x10,
-  0x03,
-  0x00,
-];
+List<int> _frame(int index, List<int> chunk) {
+  final frame = <int>[
+    0x10,
+    0x02,
+    0x01,
+    0x00,
+    chunk.length + 2,
+    0x24,
+    index,
+    ...chunk,
+    0x10,
+    0x03,
+    0x00,
+  ];
+  var checksum = 1;
+  for (var i = 2; i < frame.length - 3; i++) {
+    checksum ^= frame[i];
+  }
+  frame[frame.length - 1] = checksum;
+  return frame;
+}
 
 void _writeAscii(List<int> stream, int offset, String value) {
   final bytes = value.codeUnits;

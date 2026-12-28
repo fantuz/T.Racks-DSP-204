@@ -47,6 +47,7 @@ void main() {
     source.setTestTone(source: 3, frequencyIndex: 17);
 
     final snapshot = source.exportOfflineSnapshot();
+    (snapshot['matrixGains'] as Map<String, double>)['Out 9:In A'] = -12.0;
     target.applyOfflineSnapshot(snapshot);
 
     expect(target.hasLocalChanges, isTrue);
@@ -55,6 +56,7 @@ void main() {
     expect(target.getInputPhase('In A'), isTrue);
     expect(target.getMatrixEnabled('Out 1', 'In A'), isTrue);
     expect(target.getMatrixGain('Out 1', 'In A'), -6.0);
+    expect(target.getMatrixGain('Out 9', 'In A'), 0.0);
     expect(target.getGeqBand('In A', 0), 2.5);
     expect(target.getGeqBypass('In A'), isTrue);
 

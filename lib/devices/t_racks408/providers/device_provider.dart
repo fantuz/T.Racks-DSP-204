@@ -820,7 +820,7 @@ class DeviceProvider extends ChangeNotifier {
     _applyBoolMap(_inputPhase, snapshot['inputPhase']);
     _applyBoolMap(_outputPhase, snapshot['outputPhase']);
     _applyIntMap(_matrixRouting, snapshot['matrixRouting'], 0, 15);
-    _applyDoubleMap(_matrixGains, snapshot['matrixGains'], -60.0, 0.0);
+    _applyMatrixGainMap(snapshot['matrixGains']);
     _applyBoolMap(_geqBypass, snapshot['geqBypass']);
 
     for (final entry in _asMap(snapshot['aliases']).entries) {
@@ -1030,6 +1030,25 @@ class DeviceProvider extends ChangeNotifier {
         entry.value,
         target[entry.key]!,
       ).clamp(min, max).toDouble();
+    }
+  }
+
+  void _applyMatrixGainMap(Object? source) {
+    for (final entry in _asMap(source).entries) {
+      final separator = entry.key.indexOf(':');
+      if (separator <= 0 || separator == entry.key.length - 1) continue;
+
+      final output = entry.key.substring(0, separator);
+      final input = entry.key.substring(separator + 1);
+      if (!profile.outputChannels.contains(output) ||
+          !profile.inputChannels.contains(input)) {
+        continue;
+      }
+
+      _matrixGains[entry.key] = _num(
+        entry.value,
+        0.0,
+      ).clamp(-60.0, 0.0).toDouble();
     }
   }
 
