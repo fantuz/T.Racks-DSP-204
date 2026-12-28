@@ -28,8 +28,12 @@ DSP 204 safety tests additionally cover:
 - hardware-verified read-only request framing;
 - fragmented, coalesced and noisy TCP stream reassembly;
 - decoder-level rejection of checksum-invalid frames before state or meter
-  consumers, including resynchronisation past checksum-invalid frames and an
-  incomplete false header with an oversized declared length;
+  consumers, including resynchronisation past complete checksum-invalid
+  frames;
+- preservation of fragmented outer frames whose payload contains a complete
+  checksum-valid frame-shaped subsequence;
+- explicit decoder reset on an awaited-response timeout or reconnect, which is
+  the safe recovery boundary for an incomplete false header;
 - checksum/framing validation and response correlation, including generic
   `0x01` ACKs for both startup pings and preset operations;
 - explicit DSP204 meter mapping from records 0/1 and 4..7 to its six visible

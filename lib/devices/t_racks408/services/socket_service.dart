@@ -213,7 +213,13 @@ class SocketService extends ChangeNotifier {
       _responseTimeout = Timer(const Duration(milliseconds: 500), () {
         _responseTimeout = null;
         if (_awaitingResponse) {
-          debugPrint('Response timeout — resetting awaitingResponse');
+          debugPrint(
+            'Response timeout — resetting decoder and awaitingResponse',
+          );
+          // The awaited response is abandoned at this explicit timeout. It is
+          // now safe to discard any incomplete declared frame; doing so during
+          // normal stream decoding could mistake payload bytes for a frame.
+          _frameDecoder.reset();
           _awaitingResponse = false;
           _expectedQueueResponseCommand = null;
           _trySendNext();

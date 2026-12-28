@@ -57,13 +57,34 @@ void main() {
     expect(decoder.add([...corrupt, ...valid]), [valid]);
   });
 
-  test('does not let an incomplete false header pin a later valid frame', () {
+  test('recovers an incomplete false header only at explicit reset', () {
     final decoder = ProtocolFrameDecoder();
     final valid = TRacks204Protocol.deviceInfo();
     final falseHeader = [0x10, 0x02, 0x00, 0x01, 0xff, 0x99, 0x98];
 
-    expect(decoder.add([...falseHeader, ...valid]), [valid]);
+    expect(decoder.add([...falseHeader, ...valid]), isEmpty);
+    decoder.reset();
+    expect(decoder.add(valid), [valid]);
   });
+
+  test(
+    'preserves a nested valid-looking frame inside a fragmented payload',
+    () {
+      final decoder = ProtocolFrameDecoder();
+      final nested = TRacks204Protocol.deviceInfo();
+      final payload = [0x24, ...nested, 0x55];
+      final body = [0x01, 0x00, payload.length, ...payload];
+      var checksum = 1;
+      for (final byte in body) {
+        checksum ^= byte;
+      }
+      final outer = [0x10, 0x02, ...body, 0x10, 0x03, checksum];
+      final splitAfterNested = 6 + nested.length;
+
+      expect(decoder.add(outer.sublist(0, splitAfterNested)), isEmpty);
+      expect(decoder.add(outer.sublist(splitAfterNested)), [outer]);
+    },
+  );
 
   test('matches only the expected response opcode', () {
     List<int> response(int command) {

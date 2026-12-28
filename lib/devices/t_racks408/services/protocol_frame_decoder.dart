@@ -66,17 +66,11 @@ class ProtocolFrameDecoder {
 
       final payloadLength = _buffer[4];
       final frameLength = payloadLength + 8;
-      if (_buffer.length < frameLength) {
-        // A corrupt/noisy header can declare an incomplete 263-byte frame and
-        // otherwise pin a complete valid frame that already follows it. A
-        // checksum-valid later frame is stronger evidence than the incomplete
-        // candidate. If none exists, retain the candidate for the next
-        // callback so legitimate fragmented frames are not discarded.
-        final laterFrame = _findCompleteValidFrameStart(1);
-        if (laterFrame < 0) break;
-        _buffer.removeRange(0, laterFrame);
-        continue;
-      }
+      // Never scan inside an incomplete declared frame. Its payload may
+      // legitimately contain a complete checksum-valid frame-shaped byte
+      // sequence. Transport timeout/disconnect is the explicit recovery
+      // boundary for a false incomplete header.
+      if (_buffer.length < frameLength) break;
 
       final candidate = _buffer.sublist(0, frameLength);
       if (!protocolChecksumIsValid(candidate)) {
@@ -99,21 +93,6 @@ class ProtocolFrameDecoder {
   int _findStart() {
     for (var i = 0; i < _buffer.length - 1; i++) {
       if (_buffer[i] == 0x10 && _buffer[i + 1] == 0x02) return i;
-    }
-    return -1;
-  }
-
-  int _findCompleteValidFrameStart(int from) {
-    // Payload length is one byte, so each candidate is at most 263 bytes. This
-    // scan is bounded by the current buffer and runs only while the leading
-    // candidate is incomplete.
-    for (var i = from; i <= _buffer.length - 5; i++) {
-      if (_buffer[i] != 0x10 || _buffer[i + 1] != 0x02) continue;
-      final frameLength = _buffer[i + 4] + 8;
-      if (_buffer.length - i < frameLength) continue;
-      if (protocolChecksumIsValid(_buffer.sublist(i, i + frameLength))) {
-        return i;
-      }
     }
     return -1;
   }
