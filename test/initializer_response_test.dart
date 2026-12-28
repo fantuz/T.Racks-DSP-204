@@ -55,4 +55,20 @@ void main() {
       expect(initializer.isWaitingForResponse, isFalse);
     }
   });
+
+  test('failed send does not advance or open an initializer window', () {
+    final initializer = DSPInitializer();
+
+    expect(
+      () => initializer.sendNextCommand(
+        isSocketAvailable: () => true,
+        sendToSocket: (_) => throw StateError('synthetic send failure'),
+        logDebug: (_) {},
+        onComplete: () {},
+      ),
+      throwsStateError,
+    );
+    expect(initializer.currentIndex, 0);
+    expect(initializer.isWaitingForResponse, isFalse);
+  });
 }

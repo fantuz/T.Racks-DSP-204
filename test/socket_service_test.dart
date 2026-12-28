@@ -17,7 +17,7 @@ List<int> response(int command) {
 }
 
 void main() {
-  test('response timeout clears an incomplete false frame', () async {
+  test('response timeout aborts queued work and disconnects', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final accepted = Completer<Socket>();
     final serverSubscription = server.listen(accepted.complete);
@@ -25,27 +25,42 @@ void main() {
 
     await service.connect(InternetAddress.loopbackIPv4.address, server.port);
     final peer = await accepted.future;
+    final decoder = ProtocolFrameDecoder();
+    var deviceInfoCount = 0;
+    var activePresetCount = 0;
     final requestSeen = Completer<void>();
-    final peerSubscription = peer.listen((_) {
-      if (!requestSeen.isCompleted) requestSeen.complete();
+    final peerSubscription = peer.listen((bytes) {
+      for (final frame in decoder.add(bytes)) {
+        if (frame[5] == 0x13) {
+          deviceInfoCount++;
+          if (!requestSeen.isCompleted) requestSeen.complete();
+        }
+        if (frame[5] == 0x14) activePresetCount++;
+      }
     });
 
     try {
-      final received = service.dataStream.first.timeout(
-        const Duration(seconds: 2),
-      );
-      service.enqueue(TRacks204Protocol.deviceInfo());
+      service.enqueueAll([
+        TRacks204Protocol.deviceInfo(),
+        TRacks204Protocol.activePreset(),
+      ]);
       await requestSeen.future.timeout(const Duration(seconds: 1));
 
       peer.add([0x10, 0x02, 0x00, 0x01, 0xff, 0x99, 0x98]);
       await peer.flush();
       await Future<void>.delayed(const Duration(milliseconds: 650));
 
-      final valid = TRacks204Protocol.runtimeStatus();
-      peer.add(valid);
-      await peer.flush();
-
-      expect(await received, valid);
+      expect(service.isConnected, isFalse);
+      expect(deviceInfoCount, 1);
+      expect(activePresetCount, 0);
+      try {
+        peer.add(response(0x13));
+        await peer.flush();
+      } on Object {
+        // The fail-closed peer may already have observed the local close.
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(activePresetCount, 0);
     } finally {
       await service.disconnect();
       await peerSubscription.cancel();
@@ -101,7 +116,7 @@ void main() {
     }
   });
 
-  test('keepalive false header recovers at response timeout', () async {
+  test('keepalive false header fails closed without another poll', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final accepted = Completer<Socket>();
     final serverSubscription = server.listen(accepted.complete);
@@ -112,32 +127,32 @@ void main() {
     final decoder = ProtocolFrameDecoder();
     var keepaliveCount = 0;
     final firstKeepalive = Completer<void>();
-    final secondKeepalive = Completer<void>();
     final peerSubscription = peer.listen((bytes) {
       for (final frame in decoder.add(bytes)) {
         if (frame[5] != 0x40) continue;
         keepaliveCount++;
         if (keepaliveCount == 1) firstKeepalive.complete();
-        if (keepaliveCount == 2) secondKeepalive.complete();
       }
     });
 
     try {
-      final received = service.dataStream.firstWhere(
-        (frame) => frame.length > 5 && frame[5] == 0x40,
-      ).timeout(const Duration(seconds: 2));
       service.startQueue(TRacks204Protocol.meters());
       await firstKeepalive.future.timeout(const Duration(seconds: 1));
 
       peer.add([0x10, 0x02, 0x01, 0x00, 0xff, 0x40]);
       await peer.flush();
-      await secondKeepalive.future.timeout(const Duration(seconds: 2));
+      await Future<void>.delayed(const Duration(milliseconds: 650));
 
-      final valid = response(0x40);
-      peer.add(valid);
-      await peer.flush();
-      expect(await received, valid);
-      service.stopQueue();
+      expect(service.isConnected, isFalse);
+      expect(keepaliveCount, 1);
+      try {
+        peer.add(response(0x40));
+        await peer.flush();
+      } on Object {
+        // Expected when the timeout close is already visible to the peer.
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(keepaliveCount, 1);
     } finally {
       await service.disconnect();
       await peerSubscription.cancel();
@@ -246,7 +261,7 @@ void main() {
     }
   });
 
-  test('direct config retry recovers from incomplete false response', () async {
+  test('new direct request discards idle partial response residue', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final accepted = Completer<Socket>();
     final serverSubscription = server.listen(accepted.complete);
@@ -255,57 +270,42 @@ void main() {
     await service.connect(InternetAddress.loopbackIPv4.address, server.port);
     final peer = await accepted.future;
     final decoder = ProtocolFrameDecoder();
-    var requestCount = 0;
-    final firstRequest = Completer<void>();
-    final secondRequest = Completer<void>();
+    final requestSeen = Completer<void>();
     final peerSubscription = peer.listen((bytes) {
       for (final frame in decoder.add(bytes)) {
-        if (frame[5] != 0x27) continue;
-        requestCount++;
-        if (requestCount == 1) firstRequest.complete();
-        if (requestCount == 2) secondRequest.complete();
+        if (frame[5] == 0x27 && !requestSeen.isCompleted) {
+          requestSeen.complete();
+        }
       }
     });
     var timeoutCount = 0;
-    final firstTimeout = Completer<void>();
 
     try {
-      service.send(
-        TRacks204Protocol.configPage(0),
-        onTimeout: () {
-          timeoutCount++;
-          firstTimeout.complete();
-        },
-      );
-      await firstRequest.future.timeout(const Duration(seconds: 1));
-
-      peer.add([0x10, 0x02, 0x01, 0x00, 0xff, 0x24]);
+      final stale = response(0x24);
+      peer.add(stale.sublist(0, 5));
       await peer.flush();
-      await firstTimeout.future.timeout(const Duration(seconds: 2));
-      expect(timeoutCount, 1);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
 
-      final configResponse = service.dataStream.firstWhere(
+      final received = service.dataStream.firstWhere(
         (frame) => frame.length > 5 && frame[5] == 0x24,
       ).timeout(const Duration(seconds: 2));
       service.send(
-        TRacks204Protocol.configPage(1),
+        TRacks204Protocol.configPage(0),
         onTimeout: () => timeoutCount++,
       );
-      await secondRequest.future.timeout(const Duration(seconds: 1));
+      await requestSeen.future.timeout(const Duration(seconds: 1));
 
-      // Remainder of the abandoned false frame arrives after the retry. It has
-      // no new header and cannot satisfy the fresh 0x24 expectation.
-      peer.add([0xaa, 0xbb, 0x10, 0x03, 0x00]);
+      peer.add(stale.sublist(5));
       await peer.flush();
       await Future<void>.delayed(const Duration(milliseconds: 100));
-      expect(timeoutCount, 1);
+      expect(timeoutCount, 0);
 
       final valid = response(0x24);
       peer.add(valid);
       await peer.flush();
-      expect(await configResponse, valid);
+      expect(await received, valid);
       await Future<void>.delayed(const Duration(milliseconds: 550));
-      expect(timeoutCount, 1);
+      expect(timeoutCount, 0);
     } finally {
       await service.disconnect();
       await peerSubscription.cancel();

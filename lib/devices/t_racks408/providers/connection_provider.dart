@@ -61,6 +61,7 @@ class ConnectionProvider extends ChangeNotifier {
   // Connection state
   String _connectionStatus = 'Disconnected';
   bool _isLoading = false;
+  bool _disconnectRequested = false;
 
   // Debug messages
   final List<DebugEntry> _debugEntries = [];
@@ -108,8 +109,17 @@ class ConnectionProvider extends ChangeNotifier {
 
   /// Handle socket state changes — only notify if status actually changed
   void _onSocketStateChanged() {
+    if (!_socketService.isConnected && !_disconnectRequested) {
+      if (_presetLoadQueue != null || _presetLoadWaiting) {
+        _abortPresetOperation('connection closed');
+      } else if (_isLoading && _initializer.isWaitingForResponse) {
+        _failInitialization('connection closed');
+      }
+    }
     final newStatus = _socketService.isConnected
         ? 'Connected to ${_socketService.host}:${_socketService.port}'
+        : _connectionStatus.startsWith('Initialization failed:')
+        ? _connectionStatus
         : 'Disconnected';
     if (newStatus != _connectionStatus) {
       _connectionStatus = newStatus;
@@ -202,6 +212,7 @@ class ConnectionProvider extends ChangeNotifier {
       _logTx(handshake);
       notifyListeners();
     } catch (e) {
+      await _socketService.disconnect();
       _connectionStatus = 'Failed to connect: $e';
       _isLoading = false;
       notifyListeners();
@@ -211,58 +222,68 @@ class ConnectionProvider extends ChangeNotifier {
 
   /// Disconnect from device
   Future<void> disconnect() async {
-    _socketService.stopQueue();
-    await _socketService.disconnect();
-    _initializer.reset();
-    _connectionStopwatch?.stop();
-    _isLoading = false;
-    notifyListeners();
+    _disconnectRequested = true;
+    try {
+      _socketService.stopQueue();
+      await _socketService.disconnect();
+      _initializer.reset();
+      _resetPresetOperationState();
+      _connectionStopwatch?.stop();
+      _isLoading = false;
+      _connectionStatus = 'Disconnected';
+      notifyListeners();
+    } finally {
+      _disconnectRequested = false;
+    }
   }
 
   /// Send next initialization command
   void _sendNextInitCommand() {
-    _initializer.sendNextCommand(
-      isSocketAvailable: () => _socketService.isConnected,
-      sendToSocket: (command) {
-        try {
+    try {
+      final result = _initializer.sendNextCommand(
+        isSocketAvailable: () => _socketService.isConnected,
+        sendToSocket: (command) {
           _socketService.send(
             command,
             onTimeout: _handleInitializationResponseTimeout,
           );
           _logTx(command);
           notifyListeners();
-        } catch (e) {
-          _addMessage('DEBUG: Send error: $e');
+        },
+        logDebug: (message) {
+          _addMessage(message);
           notifyListeners();
-        }
-      },
-      logDebug: (message) {
-        _addMessage(message);
-        notifyListeners();
-      },
-      onComplete: () {
-        // Apply parsed state to device provider
-        _applyParsedConfig(
-          channelGains: _initializer.channelGains,
-          matrixRouting: _initializer.matrixRouting,
-          geqBands: _initializer.geqBands,
-          peqBands: _initializer.peqBands,
-          hiPass: _initializer.hiPass,
-          loPass: _initializer.loPass,
-          gates: _initializer.gates,
-          compressors: _initializer.compressors,
-          limiters: _initializer.limiters,
-          delays: _initializer.delays,
-          currentPreset: _initializer.currentPreset,
-        );
+        },
+        onComplete: () {
+          // Apply parsed state to device provider
+          _applyParsedConfig(
+            channelGains: _initializer.channelGains,
+            matrixRouting: _initializer.matrixRouting,
+            geqBands: _initializer.geqBands,
+            peqBands: _initializer.peqBands,
+            hiPass: _initializer.hiPass,
+            loPass: _initializer.loPass,
+            gates: _initializer.gates,
+            compressors: _initializer.compressors,
+            limiters: _initializer.limiters,
+            delays: _initializer.delays,
+            currentPreset: _initializer.currentPreset,
+          );
 
-        _isLoading = false;
-        notifyListeners();
-        // Start the command queue with keepalive
-        final keepalive = _protocolService.buildKeepaliveCommand();
-        _socketService.startQueue(keepalive);
-      },
-    );
+          _isLoading = false;
+          notifyListeners();
+          // Start the command queue with keepalive
+          final keepalive = _protocolService.buildKeepaliveCommand();
+          _socketService.startQueue(keepalive);
+        },
+      );
+      if (result == SendCommandResult.notConnected) {
+        _failInitialization('socket unavailable');
+      }
+    } catch (error) {
+      _failInitialization('send failed: $error');
+      unawaited(_socketService.disconnect());
+    }
   }
 
   /// Load a preset by index (0-based)
@@ -327,8 +348,7 @@ class ConnectionProvider extends ChangeNotifier {
     if (_presetLoadQueue == null) return;
 
     if (!_socketService.isConnected) {
-      _addMessage('DEBUG: Preset load aborted - disconnected');
-      _finishPresetLoad();
+      _abortPresetOperation('connection closed');
       return;
     }
 
@@ -372,29 +392,42 @@ class ConnectionProvider extends ChangeNotifier {
       _logTx(command);
       notifyListeners();
     } catch (e) {
-      _addMessage('DEBUG: Preset load send error: $e');
-      _finishPresetLoad();
+      _abortPresetOperation('send failed: $e');
+      unawaited(_socketService.disconnect());
     }
   }
 
   void _handleInitializationResponseTimeout() {
     if (!_isLoading || !_initializer.isWaitingForResponse) return;
-    unawaited(_abortInitializationAfterTimeout());
+    _failInitialization('response timeout');
   }
 
-  Future<void> _abortInitializationAfterTimeout() async {
-    _addMessage('Initialization failed: response timeout');
-    await _socketService.disconnect();
+  void _failInitialization(String reason) {
+    _addMessage('Initialization failed: $reason');
     _initializer.reset();
     _isLoading = false;
-    _connectionStatus = 'Initialization failed: response timeout';
+    _connectionStatus = 'Initialization failed: $reason';
     notifyListeners();
   }
 
   void _handlePresetResponseTimeout() {
     if (!_presetLoadWaiting || _presetLoadQueue == null) return;
-    _addMessage('Preset operation failed: response timeout');
-    _finishPresetLoad();
+    _abortPresetOperation('response timeout');
+  }
+
+  void _abortPresetOperation(String reason) {
+    _addMessage('Preset operation failed: $reason');
+    _resetPresetOperationState();
+    _isLoading = false;
+    notifyListeners();
+  }
+
+  void _resetPresetOperationState() {
+    _presetLoadQueue = null;
+    _presetLoadIndex = 0;
+    _presetLoadWaiting = false;
+    _presetLoadExpectedResponseCommand = null;
+    _presetConfigParser = null;
   }
 
   void _applyParsedConfig({
@@ -462,17 +495,14 @@ class ConnectionProvider extends ChangeNotifier {
 
   /// Clean up after preset loading and restart keepalive
   void _finishPresetLoad() {
-    _presetLoadQueue = null;
-    _presetLoadIndex = 0;
-    _presetLoadWaiting = false;
-    _presetLoadExpectedResponseCommand = null;
-    _presetConfigParser = null;
+    _resetPresetOperationState();
     _isLoading = false;
     notifyListeners();
 
-    // Restart keepalive
-    final keepalive = _protocolService.buildKeepaliveCommand();
-    _socketService.startQueue(keepalive);
+    if (_socketService.isConnected) {
+      final keepalive = _protocolService.buildKeepaliveCommand();
+      _socketService.startQueue(keepalive);
+    }
   }
 
   double get _elapsed =>

@@ -32,22 +32,27 @@ DSP 204 safety tests additionally cover:
   frames;
 - preservation of fragmented outer frames whose payload contains a complete
   checksum-valid frame-shaped subsequence;
-- explicit decoder reset on an awaited-response timeout or reconnect, which is
-  the safe recovery boundary for an incomplete false header;
+- fail-closed awaited-response timeouts: decoder residue, queued commands and
+  polling are abandoned, the socket is detached, and recovery requires a new
+  connection rather than continuing after an uncertain request;
 - correlated keepalive/meter polling with no overlapping request while a reply
-  is pending, including false-header recovery through the same timeout;
+  is pending, including fail-closed handling of an incomplete false reply;
 - decoder reset when polling is explicitly stopped, before a subsequent direct
   preset/load/save request can receive its response;
 - one correlated timeout window for direct startup and preset/config reads,
   including `0x27` request to `0x24` response mapping, unrelated-frame
-  rejection, clean retry after an incomplete false reply, defined
-  initialization/preset failure and disconnect cancellation;
+  rejection, defined initialization/preset failure, peer-close cleanup and
+  disconnect cancellation;
 - batch-stable response correlation: coalesced stale ACKs are classified
   against the response window present at callback entry and cannot release a
   command sent only after that decoded batch;
 - incomplete decoder residue is discarded at every matched response boundary,
   so a stale ACK prefix and delayed suffix cannot cross into the next queued or
   direct response window;
+- every new response window also discards idle partial residue, while timeout
+  and peer-close tests prove late bytes cannot release queued work, restart
+  keepalive or leave startup/preset loading indefinitely active;
+- initializer send failures do not mark a command as sent or advance startup;
 - checksum/framing validation and response correlation, including generic
   `0x01` ACKs for both startup pings and preset operations;
 - explicit DSP204 meter mapping from records 0/1 and 4..7 to its six visible

@@ -10,6 +10,7 @@ import 'protocol_frame_decoder.dart';
 
 class SocketService extends ChangeNotifier {
   Socket? _socket;
+  StreamSubscription<List<int>>? _socketSubscription;
   bool _isConnected = false;
 
   // Stream controller for incoming data
@@ -26,11 +27,9 @@ class SocketService extends ChangeNotifier {
 
   // Command queue
   final List<List<int>> _commandQueue = [];
-  bool _awaitingResponse = false;
-  int? _expectedQueueResponseCommand;
+  _ResponseWindow? _responseWindow;
   Timer? _queueTimer;
   Timer? _responseTimeout;
-  VoidCallback? _responseTimeoutCallback;
   List<int>? _keepaliveCommand;
 
   // Refresh interval (keepalive polling rate)
@@ -69,20 +68,19 @@ class SocketService extends ChangeNotifier {
       _frameDecoder.reset();
 
       // Listen for incoming data
-      _socket!.listen(
+      _socketSubscription = _socket!.listen(
         (data) {
           if (data.isNotEmpty) {
             final frames = _frameDecoder.add(data);
-            final wasAwaitingAtBatchStart = _awaitingResponse;
-            final expectedAtBatchStart = _expectedQueueResponseCommand;
+            final windowAtBatchStart = _responseWindow;
             var batchMatchedExpected = false;
 
             for (final frame in frames) {
               _packetsReceived++;
               _dataController.add(frame);
-              if (wasAwaitingAtBatchStart &&
-                  expectedAtBatchStart != null &&
-                  protocolResponseMatches(expectedAtBatchStart, frame)) {
+              final expected = windowAtBatchStart?.expectedCommand;
+              if (expected != null &&
+                  protocolResponseMatches(expected, frame)) {
                 batchMatchedExpected = true;
               }
             }
@@ -92,16 +90,13 @@ class SocketService extends ChangeNotifier {
             // the queue only after the whole batch is classified, so a stale
             // later ACK cannot acknowledge a command sent mid-batch.
             if (batchMatchedExpected &&
-                _awaitingResponse &&
-                _expectedQueueResponseCommand == expectedAtBatchStart) {
+                identical(_responseWindow, windowAtBatchStart)) {
               // Complete frames from this callback were already delivered.
               // Any incomplete decoder residue necessarily predates the next
               // command, so it cannot be that command's response. Drop it
               // before opening the next response window.
               _frameDecoder.reset();
-              _awaitingResponse = false;
-              _expectedQueueResponseCommand = null;
-              _responseTimeoutCallback = null;
+              _responseWindow = null;
               _responseTimeout?.cancel();
               _responseTimeout = null;
               _trySendNext();
@@ -110,11 +105,11 @@ class SocketService extends ChangeNotifier {
         },
         onError: (error) {
           debugPrint('Socket error: $error');
-          disconnect();
+          unawaited(disconnect());
         },
         onDone: () {
           debugPrint('Socket connection closed');
-          disconnect();
+          unawaited(disconnect());
         },
       );
 
@@ -128,16 +123,30 @@ class SocketService extends ChangeNotifier {
 
   /// Disconnect from server
   Future<void> disconnect() async {
+    final detached = _detachTransport();
+    notifyListeners();
+    await _closeDetachedTransport(detached);
+  }
+
+  /// Synchronously close every response window and detach socket callbacks.
+  ///
+  /// This is deliberately separate from the asynchronous close so timeout
+  /// handling can record its causal failure before disconnect listeners run.
+  _DetachedTransport _detachTransport() {
     stopQueue();
-    if (_socket != null) {
-      await _socket!.close();
-      _socket = null;
-    }
     _isConnected = false;
     _host = '';
     _port = 0;
     _frameDecoder.reset();
-    notifyListeners();
+    final detached = _DetachedTransport(_socketSubscription, _socket);
+    _socketSubscription = null;
+    _socket = null;
+    return detached;
+  }
+
+  Future<void> _closeDetachedTransport(_DetachedTransport detached) async {
+    await detached.subscription?.cancel();
+    await detached.socket?.close();
   }
 
   /// Send one direct command and wait for its correlated response.
@@ -185,10 +194,8 @@ class SocketService extends ChangeNotifier {
     _queueTimer = null;
     _responseTimeout?.cancel();
     _responseTimeout = null;
-    _responseTimeoutCallback = null;
     _commandQueue.clear();
-    _awaitingResponse = false;
-    _expectedQueueResponseCommand = null;
+    _responseWindow = null;
     _keepaliveCommand = null;
     // Stopping the queue explicitly abandons any partial awaited reply. Clear
     // it before a subsequent direct preset/load/save request can begin.
@@ -207,7 +214,7 @@ class SocketService extends ChangeNotifier {
   /// Send keepalive if queue is empty and not awaiting response
   void _sendKeepalive() {
     if (!_isConnected || _socket == null) return;
-    if (_awaitingResponse) return;
+    if (_responseWindow != null) return;
     if (_commandQueue.isNotEmpty) return;
     if (_keepaliveCommand == null) return;
 
@@ -222,7 +229,7 @@ class SocketService extends ChangeNotifier {
   /// Try to send the next queued command immediately
   void _trySendNext() {
     if (!_isConnected || _socket == null) return;
-    if (_awaitingResponse) return;
+    if (_responseWindow != null) return;
     if (_commandQueue.isEmpty) return;
 
     try {
@@ -239,16 +246,19 @@ class SocketService extends ChangeNotifier {
     required bool resetKeepaliveCadence,
     VoidCallback? onTimeout,
   }) {
-    if (_awaitingResponse) {
+    if (_responseWindow != null) {
       throw StateError('A DSP response is already pending');
     }
+    // An idle partial unsolicited frame predates this request and cannot be
+    // its response. Every new response window starts with a clean decoder.
+    _frameDecoder.reset();
     _socket!.add(command);
     _packetsSent++;
-    _awaitingResponse = true;
-    _expectedQueueResponseCommand = command.length > 5
-        ? expectedResponseCommand(command[5])
-        : null;
-    _responseTimeoutCallback = onTimeout;
+    final window = _ResponseWindow(
+      command.length > 5 ? expectedResponseCommand(command[5]) : null,
+      onTimeout,
+    );
+    _responseWindow = window;
     if (resetKeepaliveCadence) _resetKeepaliveTimer();
 
     // Both queued commands and periodic meter reads use one correlated
@@ -257,20 +267,26 @@ class SocketService extends ChangeNotifier {
     _responseTimeout?.cancel();
     _responseTimeout = Timer(const Duration(milliseconds: 500), () {
       _responseTimeout = null;
-      if (_awaitingResponse) {
+      if (identical(_responseWindow, window)) {
         debugPrint(
           'Response timeout — resetting decoder and awaitingResponse',
         );
         // The awaited response is abandoned at this explicit timeout. It is
         // now safe to discard any incomplete declared frame; doing so during
         // normal stream decoding could mistake payload bytes for a frame.
-        _frameDecoder.reset();
-        _awaitingResponse = false;
-        _expectedQueueResponseCommand = null;
-        final timeoutCallback = _responseTimeoutCallback;
-        _responseTimeoutCallback = null;
-        _trySendNext();
-        timeoutCallback?.call();
+        final timeoutCallback = window.onTimeout;
+        // A timed-out state-changing or read command has an uncertain result.
+        // Abort every queued command and polling path; never advance to the
+        // next command on this connection. Invalidate and detach the
+        // transport synchronously before the callback, but notify disconnect
+        // listeners only after the callback records the causal timeout.
+        final detached = _detachTransport();
+        try {
+          timeoutCallback?.call();
+        } finally {
+          notifyListeners();
+          unawaited(_closeDetachedTransport(detached));
+        }
       }
     });
   }
@@ -282,4 +298,18 @@ class SocketService extends ChangeNotifier {
     _dataController.close();
     super.dispose();
   }
+}
+
+class _DetachedTransport {
+  const _DetachedTransport(this.subscription, this.socket);
+
+  final StreamSubscription<List<int>>? subscription;
+  final Socket? socket;
+}
+
+class _ResponseWindow {
+  const _ResponseWindow(this.expectedCommand, this.onTimeout);
+
+  final int? expectedCommand;
+  final VoidCallback? onTimeout;
 }
