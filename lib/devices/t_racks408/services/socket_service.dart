@@ -72,21 +72,34 @@ class SocketService extends ChangeNotifier {
       _socket!.listen(
         (data) {
           if (data.isNotEmpty) {
-            for (final frame in _frameDecoder.add(data)) {
+            final frames = _frameDecoder.add(data);
+            final wasAwaitingAtBatchStart = _awaitingResponse;
+            final expectedAtBatchStart = _expectedQueueResponseCommand;
+            var batchMatchedExpected = false;
+
+            for (final frame in frames) {
               _packetsReceived++;
               _dataController.add(frame);
-              final expected = _expectedQueueResponseCommand;
-              if (_awaitingResponse &&
-                  expected != null &&
-                  protocolResponseMatches(expected, frame)) {
-                _awaitingResponse = false;
-                _expectedQueueResponseCommand = null;
-                _responseTimeoutCallback = null;
-                _responseTimeout?.cancel();
-                _responseTimeout = null;
-                // Immediately send next queued command after its own response.
-                _trySendNext();
+              if (wasAwaitingAtBatchStart &&
+                  expectedAtBatchStart != null &&
+                  protocolResponseMatches(expectedAtBatchStart, frame)) {
+                batchMatchedExpected = true;
               }
+            }
+
+            // Every frame decoded from this TCP callback belongs to the
+            // response window that existed when the callback began. Advance
+            // the queue only after the whole batch is classified, so a stale
+            // later ACK cannot acknowledge a command sent mid-batch.
+            if (batchMatchedExpected &&
+                _awaitingResponse &&
+                _expectedQueueResponseCommand == expectedAtBatchStart) {
+              _awaitingResponse = false;
+              _expectedQueueResponseCommand = null;
+              _responseTimeoutCallback = null;
+              _responseTimeout?.cancel();
+              _responseTimeout = null;
+              _trySendNext();
             }
           }
         },

@@ -42,6 +42,9 @@ DSP 204 safety tests additionally cover:
   including `0x27` request to `0x24` response mapping, unrelated-frame
   rejection, clean retry after an incomplete false reply, defined
   initialization/preset failure and disconnect cancellation;
+- batch-stable response correlation: coalesced stale ACKs are classified
+  against the response window present at callback entry and cannot release a
+  command sent only after that decoded batch;
 - checksum/framing validation and response correlation, including generic
   `0x01` ACKs for both startup pings and preset operations;
 - explicit DSP204 meter mapping from records 0/1 and 4..7 to its six visible

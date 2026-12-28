@@ -350,4 +350,65 @@ void main() {
       await server.close();
     }
   });
+
+  test('coalesced stale ACK cannot release the next queued command', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    final service = SocketService();
+
+    await service.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    final decoder = ProtocolFrameDecoder();
+    var pingCount = 0;
+    var deviceInfoCount = 0;
+    final firstPing = Completer<void>();
+    final secondPing = Completer<void>();
+    final deviceInfo = Completer<void>();
+    final peerSubscription = peer.listen((bytes) {
+      for (final frame in decoder.add(bytes)) {
+        if (frame[5] == 0x12) {
+          pingCount++;
+          if (pingCount == 1) firstPing.complete();
+          if (pingCount == 2) secondPing.complete();
+        }
+        if (frame[5] == 0x13) {
+          deviceInfoCount++;
+          if (!deviceInfo.isCompleted) deviceInfo.complete();
+        }
+      }
+    });
+
+    try {
+      service.enqueueAll([
+        TRacks204Protocol.ping(),
+        TRacks204Protocol.ping(),
+      ]);
+      await firstPing.future.timeout(const Duration(seconds: 1));
+
+      final ack = response(0x01);
+      peer.add([...ack, ...ack]);
+      await peer.flush();
+      await secondPing.future.timeout(const Duration(seconds: 1));
+
+      service.enqueue(TRacks204Protocol.deviceInfo());
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(deviceInfoCount, 0);
+
+      peer.add(response(0x01));
+      await peer.flush();
+      await deviceInfo.future.timeout(const Duration(seconds: 1));
+      expect(deviceInfoCount, 1);
+
+      peer.add(response(0x13));
+      await peer.flush();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    } finally {
+      await service.disconnect();
+      await peerSubscription.cancel();
+      await peer.close();
+      await serverSubscription.cancel();
+      await server.close();
+    }
+  });
 }
