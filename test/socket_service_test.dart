@@ -282,14 +282,17 @@ void main() {
     final decoder = ProtocolFrameDecoder();
     final firstKeepalive = Completer<void>();
     var directRequestCount = 0;
-    final peerSubscription = peer.listen((bytes) {
-      for (final frame in decoder.add(bytes)) {
-        if (frame[5] == 0x40 && !firstKeepalive.isCompleted) {
-          firstKeepalive.complete();
+    final peerSubscription = peer.listen(
+      (bytes) {
+        for (final frame in decoder.add(bytes)) {
+          if (frame[5] == 0x40 && !firstKeepalive.isCompleted) {
+            firstKeepalive.complete();
+          }
+          if (frame[5] == 0x14) directRequestCount++;
         }
-        if (frame[5] == 0x14) directRequestCount++;
-      }
-    });
+      },
+      onError: (_) {},
+    );
 
     try {
       service.startQueue(TRacks204Protocol.meters());

@@ -420,16 +420,19 @@ void main() {
     var holdGainResponse = false;
     var presetRequestCount = 0;
     final gainRequest = Completer<void>();
-    final peerSubscription = peer.listen((bytes) {
-      for (final frame in decoder.add(bytes)) {
-        if (frame[5] == 0x20) presetRequestCount++;
-        if (holdGainResponse && frame[5] == 0x34) {
-          if (!gainRequest.isCompleted) gainRequest.complete();
-          continue;
+    final peerSubscription = peer.listen(
+      (bytes) {
+        for (final frame in decoder.add(bytes)) {
+          if (frame[5] == 0x20) presetRequestCount++;
+          if (holdGainResponse && frame[5] == 0x34) {
+            if (!gainRequest.isCompleted) gainRequest.complete();
+            continue;
+          }
+          peer.add(_responseForRequest(frame));
         }
-        peer.add(_responseForRequest(frame));
-      }
-    });
+      },
+      onError: (_) {},
+    );
 
     await _waitUntil(
       () => provider.isSocketConnected && !provider.isLoading,
