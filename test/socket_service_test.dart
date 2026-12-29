@@ -632,8 +632,12 @@ void main() {
     try {
       service.enqueue(TRacks204Protocol.ping());
       await firstPing.future.timeout(const Duration(seconds: 1));
+      final ackReceived = service.dataStream.firstWhere(
+        (frame) => frame.length > 5 && frame[5] == 0x01,
+      );
       peer.add(response(0x01));
       await peer.flush();
+      await ackReceived.timeout(const Duration(seconds: 1));
 
       expect(service.stopQueue(), isTrue);
       service.send(TRacks204Protocol.ping());
