@@ -126,6 +126,7 @@ class ConnectionProvider extends ChangeNotifier {
   bool _isCurrentOperation(int epoch) => epoch == _operationEpoch;
 
   void _scheduleOperation(int epoch, VoidCallback callback) {
+    if (!_isCurrentOperation(epoch)) return;
     _operationTimer?.cancel();
     _operationTimer = Timer(const Duration(milliseconds: 50), () {
       _operationTimer = null;
@@ -264,13 +265,15 @@ class ConnectionProvider extends ChangeNotifier {
       notifyListeners();
     } catch (e) {
       if (_isCurrentOperation(epoch)) {
-        _beginOperation();
+        final failureEpoch = _beginOperation();
         _initializer.reset();
         _resetPresetOperationState();
         await _disconnectSocketWithoutCleanup();
-        _connectionStatus = 'Failed to connect: $e';
-        _isLoading = false;
-        notifyListeners();
+        if (_isCurrentOperation(failureEpoch)) {
+          _connectionStatus = 'Failed to connect: $e';
+          _isLoading = false;
+          notifyListeners();
+        }
       }
       rethrow;
     } finally {
