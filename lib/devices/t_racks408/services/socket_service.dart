@@ -12,9 +12,13 @@ class SocketService extends ChangeNotifier {
   Socket? _socket;
   StreamSubscription<List<int>>? _socketSubscription;
   bool _isConnected = false;
+  bool _isConnecting = false;
+  int _sessionEpoch = 0;
 
   // Stream controller for incoming data
   final _dataController = StreamController<List<int>>.broadcast();
+  final _sessionDataController =
+      StreamController<SocketDataFrame>.broadcast();
   final ProtocolFrameDecoder _frameDecoder = ProtocolFrameDecoder();
 
   // Connection info
@@ -42,7 +46,9 @@ class SocketService extends ChangeNotifier {
   int get packetsSent => _packetsSent;
   int get packetsReceived => _packetsReceived;
   int get refreshIntervalMs => _refreshIntervalMs;
+  int get sessionEpoch => _sessionEpoch;
   Stream<List<int>> get dataStream => _dataController.stream;
+  Stream<SocketDataFrame> get sessionDataStream => _sessionDataController.stream;
 
   /// Update the refresh interval (keepalive polling rate) in milliseconds.
   void setRefreshInterval(int ms) {
@@ -55,11 +61,18 @@ class SocketService extends ChangeNotifier {
 
   /// Connect to TCP server
   Future<void> connect(String host, int port) async {
+    if (_isConnecting || _isConnected || _socket != null) {
+      throw StateError('Socket connection is already active or pending');
+    }
+    _isConnecting = true;
+    final connectEpoch = ++_sessionEpoch;
     try {
-      // Close existing connection if any
-      await disconnect();
-
-      _socket = await Socket.connect(host, port);
+      final socket = await openSocket(host, port);
+      if (connectEpoch != _sessionEpoch) {
+        await socket.close();
+        throw StateError('Socket connection attempt was cancelled');
+      }
+      _socket = socket;
       _host = host;
       _port = port;
       _isConnected = true;
@@ -70,6 +83,7 @@ class SocketService extends ChangeNotifier {
       // Listen for incoming data
       _socketSubscription = _socket!.listen(
         (data) {
+          if (connectEpoch != _sessionEpoch) return;
           if (data.isNotEmpty) {
             final frames = _frameDecoder.add(data);
             final windowAtBatchStart = _responseWindow;
@@ -78,6 +92,7 @@ class SocketService extends ChangeNotifier {
             for (final frame in frames) {
               _packetsReceived++;
               _dataController.add(frame);
+              _sessionDataController.add(SocketDataFrame(connectEpoch, frame));
               final expected = windowAtBatchStart?.expectedCommand;
               if (expected != null &&
                   protocolResponseMatches(expected, frame)) {
@@ -104,10 +119,12 @@ class SocketService extends ChangeNotifier {
           }
         },
         onError: (error) {
+          if (connectEpoch != _sessionEpoch) return;
           debugPrint('Socket error: $error');
           unawaited(disconnect());
         },
         onDone: () {
+          if (connectEpoch != _sessionEpoch) return;
           debugPrint('Socket connection closed');
           unawaited(disconnect());
         },
@@ -115,11 +132,18 @@ class SocketService extends ChangeNotifier {
 
       notifyListeners();
     } catch (e) {
-      _isConnected = false;
-      notifyListeners();
+      if (connectEpoch == _sessionEpoch) {
+        _isConnected = false;
+        notifyListeners();
+      }
       rethrow;
+    } finally {
+      _isConnecting = false;
     }
   }
+
+  @protected
+  Future<Socket> openSocket(String host, int port) => Socket.connect(host, port);
 
   /// Disconnect from server
   Future<void> disconnect() async {
@@ -133,7 +157,8 @@ class SocketService extends ChangeNotifier {
   /// This is deliberately separate from the asynchronous close so timeout
   /// handling can record its causal failure before disconnect listeners run.
   _DetachedTransport _detachTransport() {
-    stopQueue();
+    _sessionEpoch++;
+    _clearQueueState();
     _isConnected = false;
     _host = '';
     _port = 0;
@@ -147,6 +172,17 @@ class SocketService extends ChangeNotifier {
   Future<void> _closeDetachedTransport(_DetachedTransport detached) async {
     await detached.subscription?.cancel();
     await detached.socket?.close();
+  }
+
+  void _clearQueueState() {
+    _queueTimer?.cancel();
+    _queueTimer = null;
+    _responseTimeout?.cancel();
+    _responseTimeout = null;
+    _commandQueue.clear();
+    _responseWindow = null;
+    _keepaliveCommand = null;
+    _frameDecoder.reset();
   }
 
   /// Send one direct command and wait for its correlated response.
@@ -182,24 +218,29 @@ class SocketService extends ChangeNotifier {
   }
 
   /// Start the command queue with keepalive
-  void startQueue(List<int> keepaliveCommand) {
-    stopQueue();
+  bool startQueue(List<int> keepaliveCommand) {
+    if (!stopQueue()) return false;
     _keepaliveCommand = keepaliveCommand;
     _resetKeepaliveTimer();
+    return true;
   }
 
   /// Stop the command queue
-  void stopQueue() {
-    _queueTimer?.cancel();
-    _queueTimer = null;
-    _responseTimeout?.cancel();
-    _responseTimeout = null;
-    _commandQueue.clear();
-    _responseWindow = null;
-    _keepaliveCommand = null;
+  ///
+  /// Returns false after failing closed when a response is still pending. A
+  /// direct preset/load/save operation must reconnect rather than reuse that
+  /// ambiguous TCP session.
+  bool stopQueue() {
+    if (_responseWindow != null && _isConnected) {
+      final detached = _detachTransport();
+      notifyListeners();
+      unawaited(_closeDetachedTransport(detached));
+      return false;
+    }
+    _clearQueueState();
     // Stopping the queue explicitly abandons any partial awaited reply. Clear
     // it before a subsequent direct preset/load/save request can begin.
-    _frameDecoder.reset();
+    return true;
   }
 
   /// Reset the keepalive timer (called after sending a command or receiving data)
@@ -221,8 +262,7 @@ class SocketService extends ChangeNotifier {
     try {
       _sendAwaitedCommand(_keepaliveCommand!, resetKeepaliveCadence: false);
     } catch (e) {
-      debugPrint('Keepalive send failed: $e');
-      stopQueue();
+      _failClosedAfterSendError('Keepalive', e);
     }
   }
 
@@ -236,9 +276,20 @@ class SocketService extends ChangeNotifier {
       final command = _commandQueue.removeAt(0);
       _sendAwaitedCommand(command, resetKeepaliveCadence: true);
     } catch (e) {
-      debugPrint('Queue send failed: $e');
-      stopQueue();
+      _failClosedAfterSendError('Queue', e);
     }
+  }
+
+  void _failClosedAfterSendError(String source, Object error) {
+    debugPrint('$source send failed: $error');
+    final detached = _detachTransport();
+    notifyListeners();
+    unawaited(_closeDetachedTransport(detached));
+  }
+
+  @protected
+  void addToSocket(List<int> command) {
+    _socket!.add(command);
   }
 
   void _sendAwaitedCommand(
@@ -252,7 +303,7 @@ class SocketService extends ChangeNotifier {
     // An idle partial unsolicited frame predates this request and cannot be
     // its response. Every new response window starts with a clean decoder.
     _frameDecoder.reset();
-    _socket!.add(command);
+    addToSocket(command);
     _packetsSent++;
     final window = _ResponseWindow(
       command.length > 5 ? expectedResponseCommand(command[5]) : null,
@@ -293,11 +344,18 @@ class SocketService extends ChangeNotifier {
 
   @override
   void dispose() {
-    stopQueue();
-    disconnect();
+    unawaited(disconnect());
     _dataController.close();
+    _sessionDataController.close();
     super.dispose();
   }
+}
+
+class SocketDataFrame {
+  const SocketDataFrame(this.sessionEpoch, this.data);
+
+  final int sessionEpoch;
+  final List<int> data;
 }
 
 class _DetachedTransport {

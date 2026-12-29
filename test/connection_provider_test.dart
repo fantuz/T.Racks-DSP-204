@@ -43,7 +43,47 @@ Future<void> _waitUntil(
   expect(predicate(), isTrue, reason: 'condition not reached before $timeout');
 }
 
+class _ControlledSocketService extends SocketService {
+  final List<Completer<Socket>> pendingConnections = [];
+
+  @override
+  Future<Socket> openSocket(String host, int port) {
+    return pendingConnections.removeAt(0).future;
+  }
+}
+
 void main() {
+  test('provider rejects overlapping connection attempts', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen((socket) {
+      if (!accepted.isCompleted) accepted.complete(socket);
+    });
+    final socket = _ControlledSocketService();
+    final candidate = Completer<Socket>();
+    socket.pendingConnections.add(candidate);
+    final provider = ConnectionProvider(socket, ProtocolService());
+
+    final first = provider.connect('pending.invalid', 9761);
+    await expectLater(
+      provider.connect('overlap.invalid', 9761),
+      throwsStateError,
+    );
+    await provider.disconnect();
+    final raw = await Socket.connect(InternetAddress.loopbackIPv4, server.port);
+    final peer = await accepted.future;
+    candidate.complete(raw);
+    await expectLater(first, throwsStateError);
+    expect(provider.isLoading, isFalse);
+    expect(provider.connectionStatus, 'Disconnected');
+
+    provider.dispose();
+    socket.dispose();
+    await peer.close();
+    await serverSubscription.cancel();
+    await server.close();
+  });
+
   test('exports debug status messages as plain text', () {
     final socket = SocketService();
     final provider = ConnectionProvider(socket, ProtocolService());
@@ -167,11 +207,85 @@ void main() {
     }
   });
 
+  test('active initialization reconnect cancels stale delayed send', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final peers = <Socket>[];
+    final firstAccepted = Completer<void>();
+    final secondAccepted = Completer<void>();
+    final serverSubscription = server.listen((peer) {
+      peers.add(peer);
+      if (peers.length == 1) firstAccepted.complete();
+      if (peers.length == 2) secondAccepted.complete();
+    });
+    final socket = SocketService();
+    final provider = ConnectionProvider(socket, ProtocolService());
+
+    await provider.connect(InternetAddress.loopbackIPv4.address, server.port);
+    await firstAccepted.future.timeout(const Duration(seconds: 1));
+    final firstPeer = peers[0];
+    final firstDecoder = ProtocolFrameDecoder();
+    final firstHandshake = Completer<void>();
+    final firstSubscription = firstPeer.listen((bytes) {
+      for (final frame in firstDecoder.add(bytes)) {
+        if (frame[5] == 0x10 && !firstHandshake.isCompleted) {
+          firstHandshake.complete();
+        }
+      }
+    });
+    await firstHandshake.future.timeout(const Duration(seconds: 1));
+    final firstResponseProcessed = Completer<void>();
+    void observeFirstResponse() {
+      if (provider.initProgress > 0 && !firstResponseProcessed.isCompleted) {
+        firstResponseProcessed.complete();
+      }
+    }
+    provider.addListener(observeFirstResponse);
+    firstPeer.add(_response(0x10));
+    await firstPeer.flush();
+    await firstResponseProcessed.future.timeout(const Duration(seconds: 1));
+
+    await provider.connect(InternetAddress.loopbackIPv4.address, server.port);
+    await secondAccepted.future.timeout(const Duration(seconds: 1));
+    final secondPeer = peers[1];
+    final secondDecoder = ProtocolFrameDecoder();
+    final secondCommands = <int>[];
+    final secondDeviceInfo = Completer<void>();
+    final secondSubscription = secondPeer.listen((bytes) {
+      for (final frame in secondDecoder.add(bytes)) {
+        secondCommands.add(frame[5]);
+        if (frame[5] == 0x13 && !secondDeviceInfo.isCompleted) {
+          secondDeviceInfo.complete();
+        }
+      }
+    });
+
+    await _waitUntil(() => secondCommands.contains(0x10));
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(secondCommands, [0x10]);
+    expect(provider.isLoading, isTrue);
+
+    secondPeer.add(_response(0x10));
+    await secondPeer.flush();
+    await secondDeviceInfo.future.timeout(const Duration(seconds: 1));
+
+    provider.removeListener(observeFirstResponse);
+    await provider.disconnect();
+    provider.dispose();
+    socket.dispose();
+    await firstSubscription.cancel();
+    await secondSubscription.cancel();
+    for (final peer in peers) {
+      await peer.close();
+    }
+    await serverSubscription.cancel();
+    await server.close();
+  });
+
   test('preset peer close aborts without restarting keepalive', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final accepted = Completer<Socket>();
     final serverSubscription = server.listen(accepted.complete);
-    final socket = SocketService()..setRefreshInterval(20);
+    final socket = SocketService();
     final provider = ConnectionProvider(socket, ProtocolService());
 
     await provider.connect(InternetAddress.loopbackIPv4.address, server.port);
@@ -212,5 +326,141 @@ void main() {
       await serverSubscription.cancel();
       await server.close();
     }
+  });
+
+  test('active preset reconnect cancels stale delayed preset send', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final peers = <Socket>[];
+    final firstAccepted = Completer<void>();
+    final secondAccepted = Completer<void>();
+    final serverSubscription = server.listen((peer) {
+      peers.add(peer);
+      if (peers.length == 1) firstAccepted.complete();
+      if (peers.length == 2) secondAccepted.complete();
+    });
+    final socket = SocketService();
+    final provider = ConnectionProvider(socket, ProtocolService());
+
+    await provider.connect(InternetAddress.loopbackIPv4.address, server.port);
+    await firstAccepted.future.timeout(const Duration(seconds: 1));
+    final firstPeer = peers[0];
+    final firstDecoder = ProtocolFrameDecoder();
+    var holdPresetResponse = false;
+    final presetRequest = Completer<void>();
+    final firstSubscription = firstPeer.listen((bytes) {
+      for (final frame in firstDecoder.add(bytes)) {
+        if (holdPresetResponse && frame[5] == 0x20) {
+          if (!presetRequest.isCompleted) presetRequest.complete();
+          continue;
+        }
+        firstPeer.add(_responseForRequest(frame));
+      }
+    });
+
+    await _waitUntil(
+      () => provider.isSocketConnected && !provider.isLoading,
+      timeout: const Duration(seconds: 12),
+    );
+    holdPresetResponse = true;
+    provider.loadPreset(0);
+    await presetRequest.future.timeout(const Duration(seconds: 1));
+    final presetResponseProcessed = Completer<void>();
+    void observePresetResponse() {
+      final log = provider.exportDebugLogText(includeTimestamps: false);
+      if (log.contains('Preset load response') &&
+          !presetResponseProcessed.isCompleted) {
+        presetResponseProcessed.complete();
+      }
+    }
+    provider.addListener(observePresetResponse);
+    firstPeer.add(_response(0x01));
+    await firstPeer.flush();
+    await presetResponseProcessed.future.timeout(const Duration(seconds: 1));
+
+    await provider.connect(InternetAddress.loopbackIPv4.address, server.port);
+    await secondAccepted.future.timeout(const Duration(seconds: 1));
+    final secondPeer = peers[1];
+    final secondDecoder = ProtocolFrameDecoder();
+    final secondCommands = <int>[];
+    final secondSubscription = secondPeer.listen((bytes) {
+      for (final frame in secondDecoder.add(bytes)) {
+        secondCommands.add(frame[5]);
+      }
+    });
+    await _waitUntil(() => secondCommands.contains(0x10));
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+
+    expect(secondCommands, [0x10]);
+    expect(provider.isLoading, isTrue);
+
+    provider.removeListener(observePresetResponse);
+    await provider.disconnect();
+    provider.dispose();
+    socket.dispose();
+    await firstSubscription.cancel();
+    await secondSubscription.cancel();
+    for (final peer in peers) {
+      await peer.close();
+    }
+    await serverSubscription.cancel();
+    await server.close();
+  });
+
+  test('pending queued gain makes preset load fail closed', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    final socket = SocketService();
+    final protocol = ProtocolService();
+    final provider = ConnectionProvider(socket, protocol);
+
+    await provider.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    final decoder = ProtocolFrameDecoder();
+    var holdGainResponse = false;
+    var presetRequestCount = 0;
+    final gainRequest = Completer<void>();
+    final peerSubscription = peer.listen((bytes) {
+      for (final frame in decoder.add(bytes)) {
+        if (frame[5] == 0x20) presetRequestCount++;
+        if (holdGainResponse && frame[5] == 0x34) {
+          if (!gainRequest.isCompleted) gainRequest.complete();
+          continue;
+        }
+        peer.add(_responseForRequest(frame));
+      }
+    });
+
+    await _waitUntil(
+      () => provider.isSocketConnected && !provider.isLoading,
+      timeout: const Duration(seconds: 12),
+    );
+    holdGainResponse = true;
+    socket.enqueue(protocol.buildGainCommand('In A', 0.0));
+    await gainRequest.future.timeout(const Duration(seconds: 1));
+
+    provider.loadPreset(0);
+    expect(socket.isConnected, isFalse);
+    expect(provider.isLoading, isFalse);
+    expect(presetRequestCount, 0);
+    expect(
+      provider.exportDebugLogText(includeTimestamps: false),
+      contains('pending DSP response; reconnect required'),
+    );
+    try {
+      peer.add(_response(0x01));
+      await peer.flush();
+    } on Object {
+      // The pending gain window has already failed closed.
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(presetRequestCount, 0);
+
+    provider.dispose();
+    socket.dispose();
+    await peerSubscription.cancel();
+    await peer.close();
+    await serverSubscription.cancel();
+    await server.close();
   });
 }

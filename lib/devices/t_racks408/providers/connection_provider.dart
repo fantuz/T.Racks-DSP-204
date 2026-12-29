@@ -61,7 +61,10 @@ class ConnectionProvider extends ChangeNotifier {
   // Connection state
   String _connectionStatus = 'Disconnected';
   bool _isLoading = false;
-  bool _disconnectRequested = false;
+  bool _connectInProgress = false;
+  int _disconnectCleanupSuppressions = 0;
+  int _operationEpoch = 0;
+  Timer? _operationTimer;
 
   // Debug messages
   final List<DebugEntry> _debugEntries = [];
@@ -76,7 +79,7 @@ class ConnectionProvider extends ChangeNotifier {
   bool get showDecoded => _showDecoded;
 
   // Data subscription
-  StreamSubscription<List<int>>? _dataSubscription;
+  StreamSubscription<SocketDataFrame>? _dataSubscription;
 
   // Getters
   String get connectionStatus => _connectionStatus;
@@ -104,12 +107,45 @@ class ConnectionProvider extends ChangeNotifier {
     _socketService.addListener(_onSocketStateChanged);
 
     // Listen to socket data for initialization sequence
-    _dataSubscription = _socketService.dataStream.listen(_handleSocketData);
+    _dataSubscription = _socketService.sessionDataStream.listen(
+      _handleSocketEvent,
+    );
+  }
+
+  void _handleSocketEvent(SocketDataFrame event) {
+    if (event.sessionEpoch != _socketService.sessionEpoch) return;
+    _handleSocketData(event.data);
+  }
+
+  int _beginOperation() {
+    _operationTimer?.cancel();
+    _operationTimer = null;
+    return ++_operationEpoch;
+  }
+
+  bool _isCurrentOperation(int epoch) => epoch == _operationEpoch;
+
+  void _scheduleOperation(int epoch, VoidCallback callback) {
+    _operationTimer?.cancel();
+    _operationTimer = Timer(const Duration(milliseconds: 50), () {
+      _operationTimer = null;
+      if (_isCurrentOperation(epoch)) callback();
+    });
+  }
+
+  Future<void> _disconnectSocketWithoutCleanup() async {
+    _disconnectCleanupSuppressions++;
+    try {
+      await _socketService.disconnect();
+    } finally {
+      _disconnectCleanupSuppressions--;
+    }
   }
 
   /// Handle socket state changes — only notify if status actually changed
   void _onSocketStateChanged() {
-    if (!_socketService.isConnected && !_disconnectRequested) {
+    if (_disconnectCleanupSuppressions > 0) return;
+    if (!_socketService.isConnected) {
       if (_presetLoadQueue != null || _presetLoadWaiting) {
         _abortPresetOperation('connection closed');
       } else if (_isLoading && _initializer.isWaitingForResponse) {
@@ -129,6 +165,7 @@ class ConnectionProvider extends ChangeNotifier {
 
   /// Handle incoming socket data
   void _handleSocketData(List<int> data) {
+    final epoch = _operationEpoch;
     // Log Rx packet with both representations
     if (_showRx) {
       final hexData = _protocolService.formatAsHex(data);
@@ -156,9 +193,7 @@ class ConnectionProvider extends ChangeNotifier {
       );
       notifyListeners();
 
-      Future.delayed(const Duration(milliseconds: 50), () {
-        _sendNextPresetLoadCommand();
-      });
+      _scheduleOperation(epoch, () => _sendNextPresetLoadCommand(epoch));
     }
     // Handle initialization sequence
     else if (_initializer.isWaitingForResponse) {
@@ -175,27 +210,43 @@ class ConnectionProvider extends ChangeNotifier {
       notifyListeners();
 
       // Send next command after delay
-      Future.delayed(const Duration(milliseconds: 50), () {
-        _sendNextInitCommand();
-      });
+      _scheduleOperation(epoch, () => _sendNextInitCommand(epoch));
     }
     // During keepalive: don't notify just for debug messages
   }
 
   /// Connect to device
   Future<void> connect(String ip, int port) async {
+    if (_connectInProgress) {
+      throw StateError('A connection attempt is already in progress');
+    }
+    _connectInProgress = true;
+    final epoch = _beginOperation();
     try {
+      _initializer.reset();
+      _resetPresetOperationState();
       _isLoading = true;
       _connectionStatus = 'Connecting...';
       _debugEntries.clear();
       _connectionStopwatch = Stopwatch()..start();
       notifyListeners();
 
-      // Reset initializer
-      _initializer.reset();
+      // A provider-controlled reconnect abandons the old operation before
+      // closing its transport. Suppress that deliberate close from being
+      // misreported as a failure of the replacement session.
+      if (_socketService.isConnected) {
+        await _disconnectSocketWithoutCleanup();
+      }
+      if (!_isCurrentOperation(epoch)) {
+        throw StateError('Connection attempt was superseded');
+      }
 
       // Connect socket
       await _socketService.connect(ip, port);
+      if (!_isCurrentOperation(epoch)) {
+        await _disconnectSocketWithoutCleanup();
+        throw StateError('Connection attempt was superseded');
+      }
 
       // Start initialization sequence
       _addMessage('Connected - sending handshake...');
@@ -205,47 +256,50 @@ class ConnectionProvider extends ChangeNotifier {
       final handshake = TRacksProto.handshakeCommand;
       _socketService.send(
         handshake,
-        onTimeout: _handleInitializationResponseTimeout,
+        onTimeout: () => _handleInitializationResponseTimeout(epoch),
       );
       _initializer.markCommandSent(handshake);
 
       _logTx(handshake);
       notifyListeners();
     } catch (e) {
-      await _socketService.disconnect();
-      _connectionStatus = 'Failed to connect: $e';
-      _isLoading = false;
-      notifyListeners();
+      if (_isCurrentOperation(epoch)) {
+        _beginOperation();
+        _initializer.reset();
+        _resetPresetOperationState();
+        await _disconnectSocketWithoutCleanup();
+        _connectionStatus = 'Failed to connect: $e';
+        _isLoading = false;
+        notifyListeners();
+      }
       rethrow;
+    } finally {
+      _connectInProgress = false;
     }
   }
 
   /// Disconnect from device
   Future<void> disconnect() async {
-    _disconnectRequested = true;
-    try {
-      _socketService.stopQueue();
-      await _socketService.disconnect();
-      _initializer.reset();
-      _resetPresetOperationState();
-      _connectionStopwatch?.stop();
-      _isLoading = false;
-      _connectionStatus = 'Disconnected';
-      notifyListeners();
-    } finally {
-      _disconnectRequested = false;
-    }
+    _beginOperation();
+    _initializer.reset();
+    _resetPresetOperationState();
+    await _disconnectSocketWithoutCleanup();
+    _connectionStopwatch?.stop();
+    _isLoading = false;
+    _connectionStatus = 'Disconnected';
+    notifyListeners();
   }
 
   /// Send next initialization command
-  void _sendNextInitCommand() {
+  void _sendNextInitCommand(int epoch) {
+    if (!_isCurrentOperation(epoch)) return;
     try {
       final result = _initializer.sendNextCommand(
         isSocketAvailable: () => _socketService.isConnected,
         sendToSocket: (command) {
           _socketService.send(
             command,
-            onTimeout: _handleInitializationResponseTimeout,
+            onTimeout: () => _handleInitializationResponseTimeout(epoch),
           );
           _logTx(command);
           notifyListeners();
@@ -255,6 +309,7 @@ class ConnectionProvider extends ChangeNotifier {
           notifyListeners();
         },
         onComplete: () {
+          if (!_isCurrentOperation(epoch)) return;
           // Apply parsed state to device provider
           _applyParsedConfig(
             channelGains: _initializer.channelGains,
@@ -278,10 +333,10 @@ class ConnectionProvider extends ChangeNotifier {
         },
       );
       if (result == SendCommandResult.notConnected) {
-        _failInitialization('socket unavailable');
+        _failInitialization('socket unavailable', epoch);
       }
     } catch (error) {
-      _failInitialization('send failed: $error');
+      _failInitialization('send failed: $error', epoch);
       unawaited(_socketService.disconnect());
     }
   }
@@ -292,15 +347,22 @@ class ConnectionProvider extends ChangeNotifier {
   /// (load cmd + config dump + ping queries), then restarts keepalive.
   void loadPreset(int presetIndex) {
     if (!_socketService.isConnected || _isLoading) return;
+    final epoch = _beginOperation();
+
+    if (!_socketService.stopQueue()) {
+      _addMessage(
+        'Preset operation failed: pending DSP response; reconnect required',
+      );
+      _isLoading = false;
+      notifyListeners();
+      return;
+    }
 
     _isLoading = true;
     _addMessage(
       'Loading preset U${(presetIndex + 1).toString().padLeft(2, '0')}...',
     );
     notifyListeners();
-
-    // Stop keepalive queue
-    _socketService.stopQueue();
 
     // Build command sequence and reset state
     _presetLoadQueue = ChannelConfigParser.buildLoadPresetSequence(presetIndex);
@@ -310,7 +372,7 @@ class ConnectionProvider extends ChangeNotifier {
     _presetConfigParser = ChannelConfigParser();
 
     // Send first command
-    _sendNextPresetLoadCommand();
+    _sendNextPresetLoadCommand(epoch);
   }
 
   /// Save (store) the current settings to a preset slot (0-based index).
@@ -319,15 +381,22 @@ class ConnectionProvider extends ChangeNotifier {
   /// then restarts keepalive.
   void savePreset(int presetIndex, String presetName) {
     if (!_socketService.isConnected || _isLoading) return;
+    final epoch = _beginOperation();
+
+    if (!_socketService.stopQueue()) {
+      _addMessage(
+        'Preset operation failed: pending DSP response; reconnect required',
+      );
+      _isLoading = false;
+      notifyListeners();
+      return;
+    }
 
     _isLoading = true;
     _addMessage(
       'Saving to preset U${(presetIndex + 1).toString().padLeft(2, '0')} "$presetName"...',
     );
     notifyListeners();
-
-    // Stop keepalive queue
-    _socketService.stopQueue();
 
     // Build store command sequence and reset state
     _presetLoadQueue = ChannelConfigParser.buildStorePresetSequence(
@@ -340,11 +409,12 @@ class ConnectionProvider extends ChangeNotifier {
     _presetConfigParser = null; // No config parsing needed for save
 
     // Send first command
-    _sendNextPresetLoadCommand();
+    _sendNextPresetLoadCommand(epoch);
   }
 
   /// Send the next command in the preset loading sequence
-  void _sendNextPresetLoadCommand() {
+  void _sendNextPresetLoadCommand(int epoch) {
+    if (!_isCurrentOperation(epoch)) return;
     if (_presetLoadQueue == null) return;
 
     if (!_socketService.isConnected) {
@@ -383,7 +453,7 @@ class ConnectionProvider extends ChangeNotifier {
     try {
       _socketService.send(
         command,
-        onTimeout: _handlePresetResponseTimeout,
+        onTimeout: () => _handlePresetResponseTimeout(epoch),
       );
       _presetLoadWaiting = true;
       _presetLoadExpectedResponseCommand = command.length > 5
@@ -392,17 +462,20 @@ class ConnectionProvider extends ChangeNotifier {
       _logTx(command);
       notifyListeners();
     } catch (e) {
-      _abortPresetOperation('send failed: $e');
+      _abortPresetOperation('send failed: $e', epoch);
       unawaited(_socketService.disconnect());
     }
   }
 
-  void _handleInitializationResponseTimeout() {
+  void _handleInitializationResponseTimeout(int epoch) {
+    if (!_isCurrentOperation(epoch)) return;
     if (!_isLoading || !_initializer.isWaitingForResponse) return;
-    _failInitialization('response timeout');
+    _failInitialization('response timeout', epoch);
   }
 
-  void _failInitialization(String reason) {
+  void _failInitialization(String reason, [int? epoch]) {
+    if (epoch != null && !_isCurrentOperation(epoch)) return;
+    _beginOperation();
     _addMessage('Initialization failed: $reason');
     _initializer.reset();
     _isLoading = false;
@@ -410,12 +483,15 @@ class ConnectionProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _handlePresetResponseTimeout() {
+  void _handlePresetResponseTimeout(int epoch) {
+    if (!_isCurrentOperation(epoch)) return;
     if (!_presetLoadWaiting || _presetLoadQueue == null) return;
-    _abortPresetOperation('response timeout');
+    _abortPresetOperation('response timeout', epoch);
   }
 
-  void _abortPresetOperation(String reason) {
+  void _abortPresetOperation(String reason, [int? epoch]) {
+    if (epoch != null && !_isCurrentOperation(epoch)) return;
+    _beginOperation();
     _addMessage('Preset operation failed: $reason');
     _resetPresetOperationState();
     _isLoading = false;
@@ -779,9 +855,10 @@ class ConnectionProvider extends ChangeNotifier {
 
   @override
   void dispose() {
-    _socketService.stopQueue();
+    _beginOperation();
     _dataSubscription?.cancel();
     _socketService.removeListener(_onSocketStateChanged);
+    _socketService.stopQueue();
     super.dispose();
   }
 }

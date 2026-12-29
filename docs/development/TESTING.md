@@ -53,6 +53,15 @@ DSP 204 safety tests additionally cover:
   and peer-close tests prove late bytes cannot release queued work, restart
   keepalive or leave startup/preset loading indefinitely active;
 - initializer send failures do not mark a command as sent or advance startup;
+- stopping polling while any queued response is pending fails closed and
+  requires reconnect; a late gain ACK cannot release or precede a direct
+  preset request on the abandoned session;
+- provider operations and socket callbacks are session-epoch isolated:
+  overlapping connects are rejected, reconnect cancels delayed startup/preset
+  advances, and stale frames or close callbacks cannot affect the replacement
+  socket;
+- synchronous socket-add failures in queued writes or keepalive polling detach
+  the transport immediately and produce no retry or later traffic;
 - checksum/framing validation and response correlation, including generic
   `0x01` ACKs for both startup pings and preset operations;
 - explicit DSP204 meter mapping from records 0/1 and 4..7 to its six visible

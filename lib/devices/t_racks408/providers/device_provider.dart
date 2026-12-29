@@ -223,7 +223,7 @@ class DeviceProvider extends ChangeNotifier {
   final SocketService _socketService;
   final ProtocolService _protocolService;
 
-  StreamSubscription<List<int>>? _dataSubscription;
+  StreamSubscription<SocketDataFrame>? _dataSubscription;
 
   // Device state
   final Map<int, String> _presets = {};
@@ -1226,7 +1226,11 @@ class DeviceProvider extends ChangeNotifier {
 
   DeviceProvider(this._socketService, this._protocolService) {
     // Listen to socket data stream
-    _dataSubscription = _socketService.dataStream.listen(_handleIncomingData);
+    _dataSubscription = _socketService.sessionDataStream.listen((event) {
+      if (event.sessionEpoch == _socketService.sessionEpoch) {
+        _handleIncomingData(event.data);
+      }
+    });
   }
 
   /// Handle incoming data from socket

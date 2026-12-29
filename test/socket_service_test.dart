@@ -16,7 +16,116 @@ List<int> response(int command) {
   return [0x10, 0x02, ...body, 0x10, 0x03, checksum];
 }
 
+class ThrowingSocketService extends SocketService {
+  bool failWrites = false;
+
+  @override
+  void addToSocket(List<int> command) {
+    if (failWrites) throw StateError('synthetic socket add failure');
+    super.addToSocket(command);
+  }
+}
+
+class ControlledConnectSocketService extends SocketService {
+  final List<Completer<Socket>> pendingConnections = [];
+
+  @override
+  Future<Socket> openSocket(String host, int port) {
+    return pendingConnections.removeAt(0).future;
+  }
+}
+
 void main() {
+  test('pending connect is exclusive and disconnect permits clean retry', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = <Socket>[];
+    final firstAccepted = Completer<void>();
+    final secondAccepted = Completer<void>();
+    final serverSubscription = server.listen((socket) {
+      accepted.add(socket);
+      if (accepted.length == 1) firstAccepted.complete();
+      if (accepted.length == 2) secondAccepted.complete();
+    });
+    final service = ControlledConnectSocketService();
+    final firstCandidate = Completer<Socket>();
+    service.pendingConnections.add(firstCandidate);
+
+    final firstConnect = service.connect('first.invalid', 9761);
+    await expectLater(
+      service.connect('overlap.invalid', 9761),
+      throwsStateError,
+    );
+    await service.disconnect();
+    final rawFirst = await Socket.connect(InternetAddress.loopbackIPv4, server.port);
+    await firstAccepted.future.timeout(const Duration(seconds: 1));
+    firstCandidate.complete(rawFirst);
+    await expectLater(firstConnect, throwsStateError);
+    expect(service.isConnected, isFalse);
+
+    final secondCandidate = Completer<Socket>();
+    service.pendingConnections.add(secondCandidate);
+    final retry = service.connect('retry.invalid', 9761);
+    final rawSecond = await Socket.connect(InternetAddress.loopbackIPv4, server.port);
+    await secondAccepted.future.timeout(const Duration(seconds: 1));
+    secondCandidate.complete(rawSecond);
+    await retry;
+    expect(service.isConnected, isTrue);
+
+    await service.disconnect();
+    for (final socket in accepted) {
+      await socket.close();
+    }
+    await serverSubscription.cancel();
+    await server.close();
+  });
+
+  test('queued synchronous add failure disconnects without later traffic', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    final service = ThrowingSocketService();
+    await service.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    var peerBytes = 0;
+    final peerSubscription = peer.listen((bytes) => peerBytes += bytes.length);
+
+    service.failWrites = true;
+    service.enqueue(TRacks204Protocol.deviceInfo());
+    expect(service.isConnected, isFalse);
+    final sent = service.packetsSent;
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(service.packetsSent, sent);
+    expect(peerBytes, 0);
+
+    await peerSubscription.cancel();
+    await peer.close();
+    await serverSubscription.cancel();
+    await server.close();
+  });
+
+  test('keepalive synchronous add failure disconnects without retry', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    final service = ThrowingSocketService()..setRefreshInterval(20);
+    await service.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    var peerBytes = 0;
+    final peerSubscription = peer.listen((bytes) => peerBytes += bytes.length);
+
+    service.failWrites = true;
+    expect(service.startQueue(TRacks204Protocol.meters()), isTrue);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(service.isConnected, isFalse);
+    expect(service.packetsSent, 0);
+    expect(peerBytes, 0);
+
+    await peerSubscription.cancel();
+    await peer.close();
+    await serverSubscription.cancel();
+    await server.close();
+  });
+
   test('response timeout aborts queued work and disconnects', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final accepted = Completer<Socket>();
@@ -162,7 +271,7 @@ void main() {
     }
   });
 
-  test('stopQueue clears a partial keepalive before a direct request', () async {
+  test('stopQueue fails closed while a keepalive response is pending', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final accepted = Completer<Socket>();
     final serverSubscription = server.listen(accepted.complete);
@@ -172,22 +281,17 @@ void main() {
     final peer = await accepted.future;
     final decoder = ProtocolFrameDecoder();
     final firstKeepalive = Completer<void>();
-    final directRequest = Completer<void>();
+    var directRequestCount = 0;
     final peerSubscription = peer.listen((bytes) {
       for (final frame in decoder.add(bytes)) {
         if (frame[5] == 0x40 && !firstKeepalive.isCompleted) {
           firstKeepalive.complete();
         }
-        if (frame[5] == 0x14 && !directRequest.isCompleted) {
-          directRequest.complete();
-        }
+        if (frame[5] == 0x14) directRequestCount++;
       }
     });
 
     try {
-      final received = service.dataStream.firstWhere(
-        (frame) => frame.length > 5 && frame[5] == 0x14,
-      ).timeout(const Duration(seconds: 2));
       service.startQueue(TRacks204Protocol.meters());
       await firstKeepalive.future.timeout(const Duration(seconds: 1));
 
@@ -195,14 +299,20 @@ void main() {
       await peer.flush();
       await Future<void>.delayed(const Duration(milliseconds: 50));
 
-      service.stopQueue();
-      service.send(TRacks204Protocol.activePreset());
-      await directRequest.future.timeout(const Duration(seconds: 1));
-
-      final valid = response(0x14);
-      peer.add(valid);
-      await peer.flush();
-      expect(await received, valid);
+      expect(service.stopQueue(), isFalse);
+      expect(service.isConnected, isFalse);
+      expect(
+        () => service.send(TRacks204Protocol.activePreset()),
+        throwsStateError,
+      );
+      try {
+        peer.add(response(0x40));
+        await peer.flush();
+      } on Object {
+        // The fail-closed transport may already be closed at the peer.
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(directRequestCount, 0);
     } finally {
       await service.disconnect();
       await peerSubscription.cancel();
