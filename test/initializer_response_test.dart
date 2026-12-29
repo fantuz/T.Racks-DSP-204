@@ -36,7 +36,29 @@ void main() {
     initializer.markCommandSent(TRacksProto.configDumpCommands.first);
 
     expect(initializer.processStartupResponse(response(0x27)), isFalse);
+    expect(initializer.processStartupResponse(response(0x24, [1])), isFalse);
     expect(initializer.processStartupResponse(response(0x24, [0])), isTrue);
+  });
+
+  test('preset-name response must match the requested slot', () {
+    final initializer = DSPInitializer();
+    initializer.markCommandSent(TRacksProto.loadAllPresetsCommands[7]);
+
+    expect(
+      initializer.processStartupResponse(
+        response(0x29, [6, ...'U07'.padRight(14).codeUnits]),
+      ),
+      isFalse,
+    );
+    expect(initializer.currentIndex, 0);
+    expect(initializer.isWaitingForResponse, isTrue);
+
+    expect(
+      initializer.processStartupResponse(
+        response(0x29, [7, ...'U08'.padRight(14).codeUnits]),
+      ),
+      isTrue,
+    );
   });
 
   test('accepts generic ACK 0x01 for both initializer pings', () {

@@ -34,10 +34,67 @@ int expectedResponseCommand(int requestCommand) => switch (requestCommand) {
 };
 
 bool protocolResponseMatches(int expectedCommand, List<int> response) =>
+    _responseEnvelopeIsValid(response) &&
+    response[5] == expectedCommand &&
+    _responseShapeIsValid(expectedCommand, response);
+
+bool _responseEnvelopeIsValid(List<int> response) =>
     response.length > 5 &&
     response[2] == 0x01 &&
-    protocolChecksumIsValid(response) &&
-    response[5] == expectedCommand;
+    response[3] == 0x00 &&
+    protocolChecksumIsValid(response);
+
+bool _responseShapeIsValid(int command, List<int> response) {
+  final payloadLength = response[4];
+  return switch (command) {
+    0x01 || 0x10 => payloadLength == 1,
+    0x13 => payloadLength >= 2,
+    0x14 => payloadLength == 2,
+    0x22 => payloadLength == 21,
+    0x24 => payloadLength >= 2,
+    // Preset-name responses are slot byte plus a fixed 14-byte name.
+    0x29 => payloadLength == 16,
+    0x2c => payloadLength == 7,
+    0x40 => payloadLength == 39,
+    _ => false,
+  };
+}
+
+/// Correlates one response to the exact request that opened its window.
+///
+/// Opcode-only matching is insufficient for config pages and preset slots,
+/// and accepting malformed response shapes can advance startup on footer or
+/// status bytes. The decoder has already checked framing/checksum; this class
+/// deliberately repeats checksum validation for direct callers.
+class ProtocolResponseMatcher {
+  ProtocolResponseMatcher.forRequest(List<int> request)
+    : requestCommand = request.length > 5 ? request[5] : -1,
+      expectedCommand = request.length > 5
+          ? expectedResponseCommand(request[5])
+          : -1,
+      discriminator = request.length > 6 &&
+              (request[5] == 0x27 || request[5] == 0x29)
+          ? request[6]
+          : null;
+
+  final int requestCommand;
+  final int expectedCommand;
+  final int? discriminator;
+
+  bool get expectsGenericAck => expectedCommand == 0x01;
+
+  bool matches(List<int> response) {
+    if (!_responseEnvelopeIsValid(response) ||
+        response[5] != expectedCommand ||
+        !_responseShapeIsValid(expectedCommand, response)) {
+      return false;
+    }
+    if (expectedCommand == 0x24 || expectedCommand == 0x29) {
+      return discriminator != null && response[6] == discriminator;
+    }
+    return true;
+  }
+}
 
 /// Reassembles the DSP byte stream into complete protocol frames.
 ///

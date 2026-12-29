@@ -9,6 +9,16 @@ import 'package:flutter/foundation.dart';
 import 'protocol_frame_decoder.dart';
 
 class SocketService extends ChangeNotifier {
+  static const responseTimeout = Duration(milliseconds: 500);
+
+  /// Bounded quiet period after a generic `0x01` ACK.
+  ///
+  /// The protocol carries no request discriminator in that ACK. This guard is
+  /// tied to the established response timeout and catches duplicates within
+  /// that window; an ACK emitted after the guard is not wire-distinguishable
+  /// from the next generic reply and remains an explicit protocol limitation.
+  static const genericAckQuiescence = responseTimeout;
+
   Socket? _socket;
   StreamSubscription<List<int>>? _socketSubscription;
   bool _isConnected = false;
@@ -34,6 +44,8 @@ class SocketService extends ChangeNotifier {
   _ResponseWindow? _responseWindow;
   Timer? _queueTimer;
   Timer? _responseTimeout;
+  Timer? _genericAckQuiescenceTimer;
+  _DeferredCommand? _deferredDirectCommand;
   List<int>? _keepaliveCommand;
 
   // Refresh interval (keepalive polling rate)
@@ -64,6 +76,7 @@ class SocketService extends ChangeNotifier {
     if (_isConnecting || _isConnected || _socket != null) {
       throw StateError('Socket connection is already active or pending');
     }
+    _clearQueueState();
     _isConnecting = true;
     final connectEpoch = ++_sessionEpoch;
     try {
@@ -87,16 +100,22 @@ class SocketService extends ChangeNotifier {
           if (data.isNotEmpty) {
             final frames = _frameDecoder.add(data);
             final windowAtBatchStart = _responseWindow;
-            var batchMatchedExpected = false;
+            var batchMatchCount = 0;
+
+            if (_genericAckQuiescenceTimer != null &&
+                frames.any((frame) => protocolResponseMatches(0x01, frame))) {
+              _failClosedAfterProtocolAmbiguity(
+                'Delayed generic ACK arrived during quiescence',
+              );
+              return;
+            }
 
             for (final frame in frames) {
               _packetsReceived++;
               _dataController.add(frame);
               _sessionDataController.add(SocketDataFrame(connectEpoch, frame));
-              final expected = windowAtBatchStart?.expectedCommand;
-              if (expected != null &&
-                  protocolResponseMatches(expected, frame)) {
-                batchMatchedExpected = true;
+              if (windowAtBatchStart?.matcher.matches(frame) ?? false) {
+                batchMatchCount++;
               }
             }
 
@@ -104,8 +123,15 @@ class SocketService extends ChangeNotifier {
             // response window that existed when the callback began. Advance
             // the queue only after the whole batch is classified, so a stale
             // later ACK cannot acknowledge a command sent mid-batch.
-            if (batchMatchedExpected &&
+            if (batchMatchCount > 0 &&
                 identical(_responseWindow, windowAtBatchStart)) {
+              if (windowAtBatchStart!.matcher.expectsGenericAck &&
+                  batchMatchCount > 1) {
+                _failClosedAfterProtocolAmbiguity(
+                  'Multiple generic ACKs arrived in one response batch',
+                );
+                return;
+              }
               // Complete frames from this callback were already delivered.
               // Any incomplete decoder residue necessarily predates the next
               // command, so it cannot be that command's response. Drop it
@@ -114,7 +140,10 @@ class SocketService extends ChangeNotifier {
               _responseWindow = null;
               _responseTimeout?.cancel();
               _responseTimeout = null;
-              _trySendNext();
+              if (windowAtBatchStart.matcher.expectsGenericAck) {
+                _startGenericAckQuiescence();
+              }
+              _tryResumeSending();
             }
           }
         },
@@ -179,6 +208,9 @@ class SocketService extends ChangeNotifier {
     _queueTimer = null;
     _responseTimeout?.cancel();
     _responseTimeout = null;
+    _genericAckQuiescenceTimer?.cancel();
+    _genericAckQuiescenceTimer = null;
+    _deferredDirectCommand = null;
     _commandQueue.clear();
     _responseWindow = null;
     _keepaliveCommand = null;
@@ -193,23 +225,31 @@ class SocketService extends ChangeNotifier {
     if (_socket == null || !_isConnected) {
       throw StateError('Socket is not connected');
     }
-    _sendAwaitedCommand(
-      command,
-      resetKeepaliveCadence: false,
-      onTimeout: onTimeout,
-    );
+    if (_responseWindow != null || _deferredDirectCommand != null) {
+      throw StateError('A DSP response is already pending');
+    }
+    final matcher = ProtocolResponseMatcher.forRequest(command);
+    if (matcher.expectsGenericAck && _genericAckQuiescenceTimer != null) {
+      _deferredDirectCommand = _DeferredCommand(command, matcher, onTimeout);
+      return;
+    }
+    _sendAwaitedCommand(command, matcher: matcher, onTimeout: onTimeout);
   }
 
   /// Enqueue a single command and send immediately if possible
-  void enqueue(List<int> command) {
+  bool enqueue(List<int> command) {
+    if (!_isConnected || _socket == null) return false;
     _commandQueue.add(command);
     _trySendNext();
+    return true;
   }
 
   /// Enqueue multiple commands and send immediately if possible
-  void enqueueAll(List<List<int>> commands) {
+  bool enqueueAll(List<List<int>> commands) {
+    if (!_isConnected || _socket == null) return false;
     _commandQueue.addAll(commands);
     _trySendNext();
+    return true;
   }
 
   /// Clear all pending commands from the queue
@@ -219,7 +259,9 @@ class SocketService extends ChangeNotifier {
 
   /// Start the command queue with keepalive
   bool startQueue(List<int> keepaliveCommand) {
-    if (!stopQueue()) return false;
+    if (_responseWindow != null || _deferredDirectCommand != null) return false;
+    _queueTimer?.cancel();
+    _commandQueue.clear();
     _keepaliveCommand = keepaliveCommand;
     _resetKeepaliveTimer();
     return true;
@@ -231,7 +273,10 @@ class SocketService extends ChangeNotifier {
   /// direct preset/load/save operation must reconnect rather than reuse that
   /// ambiguous TCP session.
   bool stopQueue() {
-    if (_responseWindow != null && _isConnected) {
+    if ((_responseWindow != null ||
+            _deferredDirectCommand != null ||
+            _genericAckQuiescenceTimer != null) &&
+        _isConnected) {
       final detached = _detachTransport();
       notifyListeners();
       unawaited(_closeDetachedTransport(detached));
@@ -256,6 +301,7 @@ class SocketService extends ChangeNotifier {
   void _sendKeepalive() {
     if (!_isConnected || _socket == null) return;
     if (_responseWindow != null) return;
+    if (_deferredDirectCommand != null) return;
     if (_commandQueue.isNotEmpty) return;
     if (_keepaliveCommand == null) return;
 
@@ -270,11 +316,21 @@ class SocketService extends ChangeNotifier {
   void _trySendNext() {
     if (!_isConnected || _socket == null) return;
     if (_responseWindow != null) return;
+    if (_deferredDirectCommand != null) return;
     if (_commandQueue.isEmpty) return;
 
     try {
-      final command = _commandQueue.removeAt(0);
-      _sendAwaitedCommand(command, resetKeepaliveCadence: true);
+      final command = _commandQueue.first;
+      final matcher = ProtocolResponseMatcher.forRequest(command);
+      if (matcher.expectsGenericAck && _genericAckQuiescenceTimer != null) {
+        return;
+      }
+      _commandQueue.removeAt(0);
+      _sendAwaitedCommand(
+        command,
+        matcher: matcher,
+        resetKeepaliveCadence: true,
+      );
     } catch (e) {
       _failClosedAfterSendError('Queue', e);
     }
@@ -287,6 +343,47 @@ class SocketService extends ChangeNotifier {
     unawaited(_closeDetachedTransport(detached));
   }
 
+  void _failClosedAfterProtocolAmbiguity(String reason) {
+    debugPrint('Protocol ambiguity: $reason');
+    final detached = _detachTransport();
+    notifyListeners();
+    unawaited(_closeDetachedTransport(detached));
+  }
+
+  void _startGenericAckQuiescence() {
+    _genericAckQuiescenceTimer?.cancel();
+    _genericAckQuiescenceTimer = Timer(
+      genericAckQuiescence,
+      () {
+        _genericAckQuiescenceTimer = null;
+        _tryResumeSending();
+      },
+    );
+  }
+
+  void _tryResumeSending() {
+    if (!_isConnected || _socket == null || _responseWindow != null) return;
+    final deferred = _deferredDirectCommand;
+    if (deferred != null) {
+      if (deferred.matcher.expectsGenericAck &&
+          _genericAckQuiescenceTimer != null) {
+        return;
+      }
+      _deferredDirectCommand = null;
+      try {
+        _sendAwaitedCommand(
+          deferred.command,
+          matcher: deferred.matcher,
+          onTimeout: deferred.onTimeout,
+        );
+      } catch (error) {
+        _failClosedAfterSendError('Deferred direct', error);
+      }
+      return;
+    }
+    _trySendNext();
+  }
+
   @protected
   void addToSocket(List<int> command) {
     _socket!.add(command);
@@ -294,7 +391,8 @@ class SocketService extends ChangeNotifier {
 
   void _sendAwaitedCommand(
     List<int> command, {
-    required bool resetKeepaliveCadence,
+    ProtocolResponseMatcher? matcher,
+    bool resetKeepaliveCadence = false,
     VoidCallback? onTimeout,
   }) {
     if (_responseWindow != null) {
@@ -303,10 +401,15 @@ class SocketService extends ChangeNotifier {
     // An idle partial unsolicited frame predates this request and cannot be
     // its response. Every new response window starts with a clean decoder.
     _frameDecoder.reset();
+    final responseMatcher = matcher ?? ProtocolResponseMatcher.forRequest(command);
+    if (responseMatcher.expectsGenericAck &&
+        _genericAckQuiescenceTimer != null) {
+      throw StateError('Generic ACK quiescence is still active');
+    }
     addToSocket(command);
     _packetsSent++;
     final window = _ResponseWindow(
-      command.length > 5 ? expectedResponseCommand(command[5]) : null,
+      responseMatcher,
       onTimeout,
     );
     _responseWindow = window;
@@ -316,7 +419,7 @@ class SocketService extends ChangeNotifier {
     // response window. This suppresses overlapping keepalives and gives a
     // false incomplete response the same explicit recovery boundary.
     _responseTimeout?.cancel();
-    _responseTimeout = Timer(const Duration(milliseconds: 500), () {
+    _responseTimeout = Timer(responseTimeout, () {
       _responseTimeout = null;
       if (identical(_responseWindow, window)) {
         debugPrint(
@@ -366,8 +469,16 @@ class _DetachedTransport {
 }
 
 class _ResponseWindow {
-  const _ResponseWindow(this.expectedCommand, this.onTimeout);
+  const _ResponseWindow(this.matcher, this.onTimeout);
 
-  final int? expectedCommand;
+  final ProtocolResponseMatcher matcher;
+  final VoidCallback? onTimeout;
+}
+
+class _DeferredCommand {
+  const _DeferredCommand(this.command, this.matcher, this.onTimeout);
+
+  final List<int> command;
+  final ProtocolResponseMatcher matcher;
   final VoidCallback? onTimeout;
 }

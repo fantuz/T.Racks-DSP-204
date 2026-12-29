@@ -25,7 +25,10 @@ List<int> _responseForRequest(List<int> request) {
     0x2c => List<int>.filled(6, 0),
     0x22 => List<int>.filled(20, 0),
     0x14 => <int>[0],
-    0x29 => <int>[request.length > 6 ? request[6] : 0, ...'U01'.codeUnits],
+    0x29 => <int>[
+        request.length > 6 ? request[6] : 0,
+        ...'U01'.padRight(14).codeUnits,
+      ],
     0x24 => <int>[request.length > 6 ? request[6] : 0],
     _ => const <int>[],
   };
@@ -49,6 +52,17 @@ class _ControlledSocketService extends SocketService {
   @override
   Future<Socket> openSocket(String host, int port) {
     return pendingConnections.removeAt(0).future;
+  }
+}
+
+class _DelayedDisconnectSocketService extends SocketService {
+  Completer<void>? disconnectGate;
+
+  @override
+  Future<void> disconnect() async {
+    await super.disconnect();
+    final gate = disconnectGate;
+    if (gate != null) await gate.future;
   }
 }
 
@@ -77,6 +91,75 @@ void main() {
     expect(provider.isLoading, isFalse);
     expect(provider.connectionStatus, 'Disconnected');
 
+    provider.dispose();
+    socket.dispose();
+    await peer.close();
+    await serverSubscription.cancel();
+    await server.close();
+  });
+
+  test('stale disconnect completion cannot overwrite a replacement connect', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final peers = <Socket>[];
+    final secondAccepted = Completer<void>();
+    final serverSubscription = server.listen((peer) {
+      peers.add(peer);
+      if (peers.length == 2) secondAccepted.complete();
+    });
+    final socket = _DelayedDisconnectSocketService();
+    final provider = ConnectionProvider(socket, ProtocolService());
+
+    await provider.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final gate = Completer<void>();
+    socket.disconnectGate = gate;
+    final staleDisconnect = provider.disconnect();
+    await _waitUntil(() => !socket.isConnected);
+
+    await provider.connect(InternetAddress.loopbackIPv4.address, server.port);
+    await secondAccepted.future.timeout(const Duration(seconds: 1));
+    expect(provider.isLoading, isTrue);
+    expect(socket.isConnected, isTrue);
+
+    gate.complete();
+    await staleDisconnect;
+    expect(provider.isLoading, isTrue);
+    expect(socket.isConnected, isTrue);
+    expect(provider.connectionStatus, isNot('Disconnected'));
+
+    socket.disconnectGate = null;
+    await provider.disconnect();
+    provider.dispose();
+    socket.dispose();
+    for (final peer in peers) {
+      await peer.close();
+    }
+    await serverSubscription.cancel();
+    await server.close();
+  });
+
+  test('overlapping disconnect completions remain deterministic', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    final socket = _DelayedDisconnectSocketService();
+    final provider = ConnectionProvider(socket, ProtocolService());
+
+    await provider.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    final gate = Completer<void>();
+    socket.disconnectGate = gate;
+
+    final first = provider.disconnect();
+    await _waitUntil(() => !socket.isConnected);
+    final second = provider.disconnect();
+    gate.complete();
+    await Future.wait([first, second]);
+
+    expect(provider.isLoading, isFalse);
+    expect(provider.connectionStatus, 'Disconnected');
+    expect(socket.isConnected, isFalse);
+
+    socket.disconnectGate = null;
     provider.dispose();
     socket.dispose();
     await peer.close();

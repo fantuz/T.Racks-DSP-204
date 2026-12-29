@@ -16,7 +16,7 @@ class DSPInitializer extends ChangeNotifier {
   final List<List<int>> _commandQueue = [];
   int _currentCommandIndex = 0;
   bool _waitingForResponse = false;
-  int? _expectedResponseCommand;
+  ProtocolResponseMatcher? _responseMatcher;
 
   // Preset storage
   final Map<int, String> _presets = {};
@@ -62,7 +62,7 @@ class DSPInitializer extends ChangeNotifier {
   void reset() {
     _currentCommandIndex = 0;
     _waitingForResponse = false;
-    _expectedResponseCommand = null;
+    _responseMatcher = null;
     _presets.clear();
     _configParser.reset();
   }
@@ -79,11 +79,7 @@ class DSPInitializer extends ChangeNotifier {
   /// Mark that a command was sent and we're waiting for response
   void markCommandSent(List<int> command) {
     _waitingForResponse = true;
-    if (command.length > 5) {
-      _expectedResponseCommand = expectedResponseCommand(command[5]);
-    } else {
-      _expectedResponseCommand = null;
-    }
+    _responseMatcher = ProtocolResponseMatcher.forRequest(command);
   }
 
   /// Check if initialization is complete
@@ -153,12 +149,12 @@ class DSPInitializer extends ChangeNotifier {
     if (!_waitingForResponse || data.length <= 5 || data[2] != 0x01) {
       return false;
     }
-    final expected = _expectedResponseCommand;
-    if (expected == null || !protocolResponseMatches(expected, data)) {
+    final matcher = _responseMatcher;
+    if (matcher == null || !matcher.matches(data)) {
       return false;
     }
     _waitingForResponse = false;
-    _expectedResponseCommand = null;
+    _responseMatcher = null;
     _currentCommandIndex++;
     return true;
   }

@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:dsp/devices/t_racks408/device_profile.dart';
+import 'package:dsp/devices/t_racks408/load_preset.dart';
 import 'package:dsp/devices/t_racks408/services/protocol_service.dart';
 
 void main() {
@@ -518,6 +519,93 @@ void main() {
     });
   });
 
+  group('DSP204 decode-only write boundary', () {
+    final proto = ProtocolService(profile: DeviceProfiles.dsp204);
+
+    test('rejects every public control-write builder', () {
+      final builders = <List<int> Function()>[
+        () => proto.buildGainCommand('In A', 0),
+        () => proto.buildMuteCommand('In A', true),
+        () => proto.buildPhaseCommand('In A', true),
+        () => proto.buildGeqBandCommand('In A', 0, 0),
+        () => proto.buildGeqBypassCommand('In A', true),
+        () => proto.buildMatrixRoutingCommand('Out 1', 1),
+        () => proto.buildMatrixGainCommand('Out 1', 'In A', 0),
+        () => proto.buildPeqBandCommand(
+          'In A',
+          0,
+          gainDb: 0,
+          freqRaw: 100,
+          qRaw: 10,
+          type: 0,
+          bypass: false,
+        ),
+        () => proto.buildHiPassCommand('In A', 100, 0),
+        () => proto.buildLoPassCommand('In A', 100, 0),
+        () => proto.buildChannelNameCommand('In A', 'Input'),
+        () => proto.buildGateCommand(
+          'In A',
+          thresholdDb: -40,
+          attackMs: 10,
+          holdMs: 100,
+          releaseMs: 500,
+        ),
+        () => proto.buildCompressorCommand(
+          'Out 1',
+          thresholdDb: -20,
+          ratioRaw: 4,
+          kneeDb: 6,
+          attackMs: 20,
+          releaseMs: 500,
+        ),
+        () => proto.buildLimiterCommand(
+          'Out 1',
+          thresholdDb: -10,
+          attackMs: 20,
+          releaseMs: 500,
+        ),
+        () => proto.buildDelayCommand('Out 1', 1),
+        () => proto.buildDelayUnitCommand(0),
+        () => proto.buildTestToneCommand(0),
+      ];
+
+      for (final builder in builders) {
+        expect(builder, throwsUnsupportedError);
+      }
+    });
+
+    test('rejects every preset-write builder but permits read keepalive', () {
+      final presetBuilders = <Object? Function()>[
+        () => ChannelConfigParser.buildLoadPresetCommand(
+          0,
+          profile: DeviceProfiles.dsp204,
+        ),
+        () => ChannelConfigParser.buildLoadPresetSequence(
+          0,
+          profile: DeviceProfiles.dsp204,
+        ),
+        () => ChannelConfigParser.buildStorePresetNameCommand(
+          'U01',
+          profile: DeviceProfiles.dsp204,
+        ),
+        () => ChannelConfigParser.buildStorePresetSlotCommand(
+          0,
+          profile: DeviceProfiles.dsp204,
+        ),
+        () => ChannelConfigParser.buildStorePresetSequence(
+          0,
+          'U01',
+          profile: DeviceProfiles.dsp204,
+        ),
+      ];
+
+      for (final builder in presetBuilders) {
+        expect(builder, throwsUnsupportedError);
+      }
+      expect(proto.buildKeepaliveCommand(), isNotEmpty);
+    });
+  });
+
   group('ProtocolService meter parsing', () {
     test('returns silence for short keepalive packets', () {
       expect(
@@ -527,12 +615,12 @@ void main() {
     });
 
     test('maps non-contiguous DSP204 records to visible channels', () {
-      final data = List<int>.filled(6 + 12 * 3, 0);
+      final payload = List<int>.filled(38, 0);
 
       void setRecord(int record, int halfHigh) {
-        final offset = 6 + record * 3;
-        data[offset] = 0x00;
-        data[offset + 1] = halfHigh;
+        final offset = record * 3;
+        payload[offset] = 0x00;
+        payload[offset + 1] = halfHigh;
       }
 
       setRecord(0, 0x3c); // In A = 1.0
@@ -546,11 +634,37 @@ void main() {
 
       expect(
         ProtocolService.parseMeterLevels(
-          data,
+          _meterResponse(payload),
           profile: DeviceProfiles.dsp204,
         ),
         [1.0, 0.5, 2.0, 0.25, 4.0, 0.125],
       );
     });
+
+    test('does not reinterpret a short meter footer as record bytes', () {
+      // Five complete records plus one data byte puts the 10 03 footer where
+      // the high/value bytes of record 5 would otherwise be read.
+      final shortPayload = List<int>.filled(16, 0);
+      final frame = _meterResponse(shortPayload);
+      expect(frame[22], 0x10);
+      expect(frame[23], 0x03);
+
+      expect(
+        ProtocolService.parseMeterLevels(
+          frame,
+          profile: DeviceProfiles.dsp204,
+        ),
+        List.filled(DeviceProfiles.dsp204.allChannels.length, 0.0),
+      );
+    });
   });
+}
+
+List<int> _meterResponse(List<int> payload) {
+  final body = [0x01, 0x00, payload.length + 1, 0x40, ...payload];
+  var checksum = 1;
+  for (final byte in body) {
+    checksum ^= byte;
+  }
+  return [0x10, 0x02, ...body, 0x10, 0x03, checksum];
 }

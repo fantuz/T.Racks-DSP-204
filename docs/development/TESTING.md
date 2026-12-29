@@ -64,8 +64,23 @@ DSP 204 safety tests additionally cover:
   the transport immediately and produce no retry or later traffic;
 - checksum/framing validation and response correlation, including generic
   `0x01` ACKs for both startup pings and preset operations;
+- request-specific response matching: source/destination, fixed/minimum reply
+  shapes, and echoed config-page/preset-slot discriminators; malformed or
+  wrong-session replies cannot advance startup or preset work;
+- bounded generic-ACK isolation: same-batch duplicates and delayed duplicates
+  within the named 500 ms response-timeout-derived quiescence period fail
+  closed, while consecutive generic writes wait for that boundary. ACKs after
+  the boundary remain wire-indistinguishable and are a documented limitation;
+- offline queue rejection, empty queues at connect, and session-epoch guards
+  for delayed gain, GEQ and PEQ writes across reconnect;
+- stale asynchronous disconnect completions cannot overwrite a replacement
+  connection, including overlapping disconnect calls;
+- the DSP204 decode-only flag rejects every public parameter and preset-write
+  builder while leaving read-only diagnostics available;
 - explicit DSP204 meter mapping from records 0/1 and 4..7 to its six visible
-  input/output channels, without exposing the provisional dynamics records;
+  input/output channels, without exposing the provisional dynamics records or
+  consuming a short frame's `10 03` footer as meter bytes;
+- malformed matrix-gain snapshot values preserve the previous valid value;
 - correct labels for active preset (`0x14`), occupancy (`0x22`) and
   runtime/lock status (`0x2c`).
 

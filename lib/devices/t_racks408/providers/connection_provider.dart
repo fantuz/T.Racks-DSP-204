@@ -55,7 +55,7 @@ class ConnectionProvider extends ChangeNotifier {
   List<List<int>>? _presetLoadQueue;
   int _presetLoadIndex = 0;
   bool _presetLoadWaiting = false;
-  int? _presetLoadExpectedResponseCommand;
+  ProtocolResponseMatcher? _presetResponseMatcher;
   ChannelConfigParser? _presetConfigParser;
 
   // Connection state
@@ -179,14 +179,14 @@ class ConnectionProvider extends ChangeNotifier {
 
     // Handle preset loading sequence
     if (_presetLoadWaiting && _presetLoadQueue != null) {
-      final expected = _presetLoadExpectedResponseCommand;
-      if (expected == null || !protocolResponseMatches(expected, data)) {
+      final matcher = _presetResponseMatcher;
+      if (matcher == null || !matcher.matches(data)) {
         _addMessage('Ignored unsolicited frame during preset operation');
         notifyListeners();
         return;
       }
       _presetLoadWaiting = false;
-      _presetLoadExpectedResponseCommand = null;
+      _presetResponseMatcher = null;
       _presetConfigParser?.processConfigChunk(data);
       _presetLoadIndex++;
       _addMessage(
@@ -283,10 +283,14 @@ class ConnectionProvider extends ChangeNotifier {
 
   /// Disconnect from device
   Future<void> disconnect() async {
-    _beginOperation();
+    final epoch = _beginOperation();
     _initializer.reset();
     _resetPresetOperationState();
     await _disconnectSocketWithoutCleanup();
+    // Closing a socket is asynchronous. A replacement connect may already
+    // own the provider by the time the old close completes; never let that
+    // stale completion overwrite the new session's loading/status state.
+    if (!_isCurrentOperation(epoch)) return;
     _connectionStopwatch?.stop();
     _isLoading = false;
     _connectionStatus = 'Disconnected';
@@ -371,7 +375,7 @@ class ConnectionProvider extends ChangeNotifier {
     _presetLoadQueue = ChannelConfigParser.buildLoadPresetSequence(presetIndex);
     _presetLoadIndex = 0;
     _presetLoadWaiting = false;
-    _presetLoadExpectedResponseCommand = null;
+    _presetResponseMatcher = null;
     _presetConfigParser = ChannelConfigParser();
 
     // Send first command
@@ -408,7 +412,7 @@ class ConnectionProvider extends ChangeNotifier {
     );
     _presetLoadIndex = 0;
     _presetLoadWaiting = false;
-    _presetLoadExpectedResponseCommand = null;
+    _presetResponseMatcher = null;
     _presetConfigParser = null; // No config parsing needed for save
 
     // Send first command
@@ -459,9 +463,7 @@ class ConnectionProvider extends ChangeNotifier {
         onTimeout: () => _handlePresetResponseTimeout(epoch),
       );
       _presetLoadWaiting = true;
-      _presetLoadExpectedResponseCommand = command.length > 5
-          ? expectedResponseCommand(command[5])
-          : null;
+      _presetResponseMatcher = ProtocolResponseMatcher.forRequest(command);
       _logTx(command);
       notifyListeners();
     } catch (e) {
@@ -505,7 +507,7 @@ class ConnectionProvider extends ChangeNotifier {
     _presetLoadQueue = null;
     _presetLoadIndex = 0;
     _presetLoadWaiting = false;
-    _presetLoadExpectedResponseCommand = null;
+    _presetResponseMatcher = null;
     _presetConfigParser = null;
   }
 

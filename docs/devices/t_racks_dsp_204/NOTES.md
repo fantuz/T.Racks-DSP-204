@@ -61,6 +61,23 @@ request configuration page 15 or later. Firmware analysis shows those values
 do not enter the same bounded read handlers. No DSP 408 configuration layout or
 write command is assumed to be valid for the DSP 204.
 
+The software boundary now enforces that policy as well: every public parameter
+and preset-write builder rejects the DSP 204 profile while
+`controlWritesValidated` is false. Read requests remain available for the
+future USB/Web bridge. This is a decode-only protocol profile, not a claim of a
+working live DSP 204 UI.
+
+Read-response correlation checks the device-to-host endpoints, checksum,
+known reply shape and opcode. Configuration (`0x24`) and preset-name (`0x29`)
+replies must also echo the requested page or slot. Generic `0x01` write ACKs
+contain no request identifier. Consecutive generic writes therefore use a
+named 500 ms quiescence period tied to the existing response timeout; duplicate
+ACKs in the same batch or during that period fail closed and require reconnect.
+An ACK delayed beyond that boundary is not distinguishable on the wire from a
+fresh ACK. This is an explicit protocol limitation, not absolute correlation.
+Delayed gain/GEQ/PEQ UI writes are also session-epoch scoped and discarded on
+disconnect/reconnect, and commands cannot be queued while offline.
+
 ## Online-first plan
 
 1. Make the DSP reachable through its working USB connection and a local

@@ -111,6 +111,14 @@ class ProtocolService {
 
   ProtocolService({this.profile = DeviceProfiles.dsp408});
 
+  void _requireControlWrites() {
+    if (!profile.controlWritesValidated) {
+      throw UnsupportedError(
+        '${profile.displayName} is decode-only; control writes are not validated',
+      );
+    }
+  }
+
   /// Decode IEEE 754 half-precision (float16) from 2 bytes in little-endian
   static double decodeFloat16(int low, int high) {
     final value = low | (high << 8);
@@ -147,13 +155,19 @@ class ProtocolService {
   }) {
     final meterCount = profile.meterRecordCount;
     final levels = <double>[];
-    // Data starts at byte 6 (after 10 02 01 00 27 40)
-    if (data.length < 6 + meterCount * 3) {
+    final footerIndex = protocolFooterIndex(data);
+    // Data starts at byte 6. Every complete 3-byte record must end before the
+    // length-addressed footer; a short frame must never reinterpret 10 03 as
+    // float bytes.
+    if (data.length <= 5 || data[5] != 0x40 || footerIndex == null) {
       return List.filled(profile.allChannels.length, 0.0);
     }
 
     for (final record in profile.meterRecordIndexes) {
       final offset = 6 + record * 3;
+      if (record < 0 || record >= meterCount || offset + 3 > footerIndex) {
+        return List.filled(profile.allChannels.length, 0.0);
+      }
       final linear = decodeFloat16(data[offset], data[offset + 1]);
       // DSP returns 0xFF 0xFF (NaN) for channels during PEQ recalculation
       levels.add(linear.isFinite ? linear : 0.0);
@@ -199,6 +213,7 @@ class ProtocolService {
 
   /// Build gain command
   List<int> buildGainCommand(String channelLabel, double dB) {
+    _requireControlWrites();
     final quantizedDb = quantizeGain(dB);
     final value = gainDbToValue(quantizedDb);
     final valueLow = value & 0xFF;
@@ -218,6 +233,7 @@ class ProtocolService {
 
   /// Build mute command
   List<int> buildMuteCommand(String channelLabel, bool mute) {
+    _requireControlWrites();
     final channel = DeviceProfiles.dsp408.channelIndex(channelLabel);
     if (channel == null) {
       throw ArgumentError('Invalid channel label: $channelLabel');
@@ -233,6 +249,7 @@ class ProtocolService {
   /// Protocol: `10 02 00 01 03 36 [channel] [phase] 10 03 [checksum]`
   /// Phase: 0x00 = normal, 0x01 = inverted.
   List<int> buildPhaseCommand(String channelLabel, bool inverted) {
+    _requireControlWrites();
     final channel = DeviceProfiles.dsp408.channelIndex(channelLabel);
     if (channel == null) {
       throw ArgumentError('Invalid channel label: $channelLabel');
@@ -260,6 +277,7 @@ class ProtocolService {
   /// Band: 0x00-0x1E (0-30, 20Hz-20kHz)
   /// Value: 0x00-0xF0 (0-240, -12.0 to +12.0 dB)
   List<int> buildGeqBandCommand(String channel, int bandIndex, double dB) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null) throw ArgumentError('Invalid GEQ channel: $channel');
     if (!DeviceProfiles.dsp408.inputChannels.contains(channel)) {
@@ -279,6 +297,7 @@ class ProtocolService {
   ///
   /// Protocol: `10 02 00 01 03 49 [channel] [bypass] 10 03 [checksum]`
   List<int> buildGeqBypassCommand(String channel, bool bypass) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null) throw ArgumentError('Invalid GEQ channel: $channel');
     if (!DeviceProfiles.dsp408.inputChannels.contains(channel)) {
@@ -296,6 +315,7 @@ class ProtocolService {
   /// Output byte: 0x04 = Out 1, ..., 0x0b = Out 8
   /// Input bitmask: 0x01 = In A, 0x02 = In B, 0x04 = In C, 0x08 = In D
   List<int> buildMatrixRoutingCommand(String output, int inputBitmask) {
+    _requireControlWrites();
     final outputByte = DeviceProfiles.dsp408.channelIndex(output);
     if (outputByte == null) {
       throw ArgumentError('Invalid output label: $output');
@@ -313,6 +333,7 @@ class ProtocolService {
   /// Protocol: `10 02 00 01 05 41 [output] [input] [gain_lo] [gain_hi] 10 03 [checksum]`
   /// Gain encoding matches channel gain: -60.0..0.0 dB.
   List<int> buildMatrixGainCommand(String output, String input, double dB) {
+    _requireControlWrites();
     final outputByte = DeviceProfiles.dsp408.channelIndex(output);
     final inputByte = DeviceProfiles.dsp408.channelIndex(input);
     if (outputByte == null ||
@@ -435,6 +456,7 @@ class ProtocolService {
     required int type,
     required bool bypass,
   }) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null) throw ArgumentError('Invalid PEQ channel: $channel');
 
@@ -465,6 +487,7 @@ class ProtocolService {
   ///
   /// Protocol: `10 02 00 01 05 32 [ch] [freq_lo] [freq_hi] [slope] 10 03 [chk]`
   List<int> buildHiPassCommand(String channel, int freqRaw, int slope) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null) throw ArgumentError('Invalid channel: $channel');
 
@@ -489,6 +512,7 @@ class ProtocolService {
   ///
   /// Protocol: `10 02 00 01 0a 3d [channel] [8 ASCII bytes] 10 03 [checksum]`
   List<int> buildChannelNameCommand(String channelLabel, String name) {
+    _requireControlWrites();
     final channel = DeviceProfiles.dsp408.channelIndex(channelLabel);
     if (channel == null) {
       throw ArgumentError('Invalid channel label: $channelLabel');
@@ -529,6 +553,7 @@ class ProtocolService {
     required int holdMs,
     required int releaseMs,
   }) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null || !DeviceProfiles.dsp408.inputChannels.contains(channel)) {
       throw ArgumentError('Invalid gate input channel: $channel');
@@ -597,6 +622,7 @@ class ProtocolService {
     required int attackMs,
     required int releaseMs,
   }) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null || !DeviceProfiles.dsp408.outputChannels.contains(channel)) {
       throw ArgumentError('Invalid compressor output channel: $channel');
@@ -639,6 +665,7 @@ class ProtocolService {
     required int attackMs,
     required int releaseMs,
   }) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null || !DeviceProfiles.dsp408.outputChannels.contains(channel)) {
       throw ArgumentError('Invalid limiter output channel: $channel');
@@ -672,6 +699,7 @@ class ProtocolService {
 
   /// Build delay command (cmd 0x38)
   List<int> buildDelayCommand(String channel, double ms) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null) throw ArgumentError('Invalid delay channel: $channel');
     final raw = delayMsToRaw(ms);
@@ -690,6 +718,7 @@ class ProtocolService {
 
   /// Build delay display-unit command (cmd 0x15): 0=ms, 1=m, 2=ft.
   List<int> buildDelayUnitCommand(int unit) {
+    _requireControlWrites();
     final dataBytes = [0x00, 0x01, 0x02, 0x15, unit.clamp(0, 2)];
     final checksum = calculateChecksum(dataBytes);
     return [0x10, 0x02, ...dataBytes, 0x10, 0x03, checksum];
@@ -708,6 +737,7 @@ class ProtocolService {
   /// For sine wave, frequencyIndex follows the 31 GEQ center frequencies
   /// (`0x00`=20Hz, `0x11`=1kHz, `0x1e`=20kHz). Other sources use index 0.
   List<int> buildTestToneCommand(int source, {int frequencyIndex = 0}) {
+    _requireControlWrites();
     final dataBytes = [
       0x00,
       0x01,
@@ -724,6 +754,7 @@ class ProtocolService {
   ///
   /// Protocol: `10 02 00 01 05 31 [ch] [freq_lo] [freq_hi] [slope] 10 03 [chk]`
   List<int> buildLoPassCommand(String channel, int freqRaw, int slope) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null) throw ArgumentError('Invalid channel: $channel');
 

@@ -11,6 +11,7 @@
 
 import 'package:flutter/foundation.dart';
 
+import 'device_profile.dart';
 import 'protocol.dart';
 import 'providers/device_provider.dart';
 import 'services/protocol_frame_decoder.dart';
@@ -418,10 +419,22 @@ class ChannelConfigParser {
     );
   }
 
+  static void _requireControlWrites(DeviceProfile profile) {
+    if (!profile.controlWritesValidated) {
+      throw UnsupportedError(
+        '${profile.displayName} is decode-only; preset writes are not validated',
+      );
+    }
+  }
+
   /// Build a load preset command for the given preset index (0-based).
   ///
   /// Protocol: `10 02 00 01 02 20 [index] 10 03 [checksum]`
-  static List<int> buildLoadPresetCommand(int presetIndex) {
+  static List<int> buildLoadPresetCommand(
+    int presetIndex, {
+    DeviceProfile profile = DeviceProfiles.dsp408,
+  }) {
+    _requireControlWrites(profile);
     // Protocol uses 1-based preset indices; our keys are 0-based
     final dataBytes = [0x00, 0x01, 0x02, 0x20, presetIndex + 1];
     int checksum = 1;
@@ -435,9 +448,13 @@ class ChannelConfigParser {
   /// 1. Load preset command
   /// 2. Config dump (29 commands)
   /// 3. Status queries (2 commands)
-  static List<List<int>> buildLoadPresetSequence(int presetIndex) {
+  static List<List<int>> buildLoadPresetSequence(
+    int presetIndex, {
+    DeviceProfile profile = DeviceProfiles.dsp408,
+  }) {
+    _requireControlWrites(profile);
     return [
-      buildLoadPresetCommand(presetIndex),
+      buildLoadPresetCommand(presetIndex, profile: profile),
       ...TRacksProto.configDumpCommands,
       ...TRacksProto.pingCommands,
     ];
@@ -447,7 +464,11 @@ class ChannelConfigParser {
   ///
   /// Protocol: `10 02 00 01 0f 26 [14-char name] 10 03 [checksum]`
   /// Name is padded with spaces to exactly 14 characters.
-  static List<int> buildStorePresetNameCommand(String name) {
+  static List<int> buildStorePresetNameCommand(
+    String name, {
+    DeviceProfile profile = DeviceProfiles.dsp408,
+  }) {
+    _requireControlWrites(profile);
     final padded = name.length >= 14
         ? name.substring(0, 14)
         : name.padRight(14);
@@ -464,7 +485,11 @@ class ChannelConfigParser {
   ///
   /// Protocol: `10 02 00 01 02 21 [slot] 10 03 [checksum]`
   /// Slot is 1-based (U01 = 1, U20 = 20).
-  static List<int> buildStorePresetSlotCommand(int presetIndex) {
+  static List<int> buildStorePresetSlotCommand(
+    int presetIndex, {
+    DeviceProfile profile = DeviceProfiles.dsp408,
+  }) {
+    _requireControlWrites(profile);
     final dataBytes = [0x00, 0x01, 0x02, 0x21, presetIndex + 1];
     int checksum = 1;
     for (final b in dataBytes) {
@@ -479,11 +504,13 @@ class ChannelConfigParser {
   /// 3. Ping/ack query (cmd 0x12 -> 0x01)
   static List<List<int>> buildStorePresetSequence(
     int presetIndex,
-    String name,
-  ) {
+    String name, {
+    DeviceProfile profile = DeviceProfiles.dsp408,
+  }) {
+    _requireControlWrites(profile);
     return [
-      buildStorePresetNameCommand(name),
-      buildStorePresetSlotCommand(presetIndex),
+      buildStorePresetNameCommand(name, profile: profile),
+      buildStorePresetSlotCommand(presetIndex, profile: profile),
       ...TRacksProto.pingCommands,
     ];
   }

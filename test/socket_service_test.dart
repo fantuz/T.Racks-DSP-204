@@ -7,8 +7,25 @@ import 'package:dsp/devices/t_racks204/protocol.dart';
 import 'package:dsp/devices/t_racks408/services/protocol_frame_decoder.dart';
 import 'package:dsp/devices/t_racks408/services/socket_service.dart';
 
-List<int> response(int command) {
-  final body = [0x01, 0x00, 0x01, command];
+List<int> response(int command, [List<int>? payload]) {
+  final responsePayload = payload ??
+      switch (command) {
+        0x13 => 'DSP204 V0104P'.codeUnits,
+        0x14 => <int>[0],
+        0x22 => List<int>.filled(20, 0),
+        0x24 => <int>[0],
+        0x29 => <int>[0, ...'U01'.padRight(14).codeUnits],
+        0x2c => List<int>.filled(6, 0),
+        0x40 => List<int>.filled(38, 0),
+        _ => const <int>[],
+      };
+  final body = [
+    0x01,
+    0x00,
+    responsePayload.length + 1,
+    command,
+    ...responsePayload,
+  ];
   var checksum = 1;
   for (final byte in body) {
     checksum ^= byte;
@@ -464,7 +481,7 @@ void main() {
     }
   });
 
-  test('coalesced stale ACK cannot release the next queued command', () async {
+  test('coalesced duplicate generic ACKs fail closed before next write', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final accepted = Completer<Socket>();
     final serverSubscription = server.listen(accepted.complete);
@@ -476,21 +493,17 @@ void main() {
     var pingCount = 0;
     var deviceInfoCount = 0;
     final firstPing = Completer<void>();
-    final secondPing = Completer<void>();
-    final deviceInfo = Completer<void>();
     final peerSubscription = peer.listen((bytes) {
       for (final frame in decoder.add(bytes)) {
         if (frame[5] == 0x12) {
           pingCount++;
           if (pingCount == 1) firstPing.complete();
-          if (pingCount == 2) secondPing.complete();
         }
         if (frame[5] == 0x13) {
           deviceInfoCount++;
-          if (!deviceInfo.isCompleted) deviceInfo.complete();
         }
       }
-    });
+    }, onError: (_) {});
 
     try {
       service.enqueueAll([
@@ -502,20 +515,141 @@ void main() {
       final ack = response(0x01);
       peer.add([...ack, ...ack]);
       await peer.flush();
-      await secondPing.future.timeout(const Duration(seconds: 1));
-
-      service.enqueue(TRacks204Protocol.deviceInfo());
       await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(service.isConnected, isFalse);
+      expect(pingCount, 1);
       expect(deviceInfoCount, 0);
+    } finally {
+      await service.disconnect();
+      await peerSubscription.cancel();
+      await peer.close();
+      await serverSubscription.cancel();
+      await server.close();
+    }
+  });
+
+  test('offline queue submissions are discarded before a later connect', () async {
+    final service = SocketService();
+    expect(service.enqueue(TRacks204Protocol.ping()), isFalse);
+    expect(
+      service.enqueueAll([
+        TRacks204Protocol.ping(),
+        TRacks204Protocol.deviceInfo(),
+      ]),
+      isFalse,
+    );
+
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    await service.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    var peerBytes = 0;
+    final peerSubscription = peer.listen((bytes) => peerBytes += bytes.length);
+
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(peerBytes, 0);
+      expect(service.packetsSent, 0);
+    } finally {
+      await service.disconnect();
+      await peerSubscription.cancel();
+      await peer.close();
+      await serverSubscription.cancel();
+      await server.close();
+    }
+  });
+
+  test('consecutive generic writes wait for the named quiet period', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    final service = SocketService();
+
+    await service.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    final decoder = ProtocolFrameDecoder();
+    var pingCount = 0;
+    final firstPing = Completer<void>();
+    final secondPing = Completer<void>();
+    final peerSubscription = peer.listen((bytes) {
+      for (final frame in decoder.add(bytes)) {
+        if (frame[5] != 0x12) continue;
+        pingCount++;
+        if (pingCount == 1) firstPing.complete();
+        if (pingCount == 2) secondPing.complete();
+      }
+    });
+
+    try {
+      service.enqueueAll([
+        TRacks204Protocol.ping(),
+        TRacks204Protocol.ping(),
+      ]);
+      await firstPing.future.timeout(const Duration(seconds: 1));
+      peer.add(response(0x01));
+      await peer.flush();
+
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(pingCount, 1);
+      await secondPing.future.timeout(const Duration(seconds: 1));
+      expect(pingCount, 2);
 
       peer.add(response(0x01));
       await peer.flush();
-      await deviceInfo.future.timeout(const Duration(seconds: 1));
-      expect(deviceInfoCount, 1);
-
-      peer.add(response(0x13));
-      await peer.flush();
       await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(service.isConnected, isTrue);
+    } finally {
+      await service.disconnect();
+      await peerSubscription.cancel();
+      await peer.close();
+      await serverSubscription.cancel();
+      await server.close();
+    }
+  });
+
+  test('a delayed generic ACK near the quiet-period boundary fails closed', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    final service = SocketService();
+
+    await service.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    final decoder = ProtocolFrameDecoder();
+    var pingCount = 0;
+    final firstPing = Completer<void>();
+    final peerSubscription = peer.listen(
+      (bytes) {
+        for (final frame in decoder.add(bytes)) {
+          if (frame[5] != 0x12) continue;
+          pingCount++;
+          if (pingCount == 1) firstPing.complete();
+        }
+      },
+      onError: (_) {},
+    );
+
+    try {
+      service.enqueueAll([
+        TRacks204Protocol.ping(),
+        TRacks204Protocol.ping(),
+      ]);
+      await firstPing.future.timeout(const Duration(seconds: 1));
+      final ack = response(0x01);
+      peer.add(ack);
+      await peer.flush();
+
+      // 400 ms is deliberately close to, but below, the documented 500 ms
+      // response-timeout-derived quiescence boundary.
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      expect(pingCount, 1);
+      peer.add(ack);
+      await peer.flush();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      expect(service.isConnected, isFalse);
+      expect(pingCount, 1);
     } finally {
       await service.disconnect();
       await peerSubscription.cancel();
