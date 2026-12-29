@@ -6,15 +6,17 @@
 import 'dart:math' as math;
 
 import '../device_profile.dart';
+import 'protocol_frame_decoder.dart';
 
 /// Types of protocol messages
 enum MessageType {
   handshake,
   deviceInfo,
   preset,
-  currentPreset,
+  activePreset,
   channelConfig,
-  presetCount,
+  presetOccupancy,
+  runtimeStatus,
   gain,
   mute,
   keepalive,
@@ -38,12 +40,22 @@ class PresetMessage extends ProtocolMessage {
     : super(MessageType.preset, rawData);
 }
 
-/// Current preset message
-class CurrentPresetMessage extends ProtocolMessage {
-  final String name;
+/// Active preset code: 0=F00, 1..20=U01..U20.
+class ActivePresetMessage extends ProtocolMessage {
+  final int code;
 
-  CurrentPresetMessage(this.name, List<int> rawData)
-    : super(MessageType.currentPreset, rawData);
+  ActivePresetMessage(this.code, List<int> rawData)
+    : super(MessageType.activePreset, rawData);
+
+  bool get isFactoryPreset => code == 0;
+
+  int? get userSlotIndex => code >= 1 && code <= 20 ? code - 1 : null;
+
+  String get label {
+    if (isFactoryPreset) return 'F00';
+    if (userSlotIndex != null) return 'U${code.toString().padLeft(2, '0')}';
+    return 'Unknown (0x${code.toRadixString(16).padLeft(2, '0')})';
+  }
 }
 
 /// Channel config chunk message (cmd 0x24)
@@ -63,12 +75,21 @@ class DeviceInfoMessage extends ProtocolMessage {
     : super(MessageType.deviceInfo, rawData);
 }
 
-/// Preset count message
-class PresetCountMessage extends ProtocolMessage {
-  final int count;
+/// Per-slot preset occupancy state.
+class PresetOccupancyMessage extends ProtocolMessage {
+  final List<int> slotStates;
 
-  PresetCountMessage(this.count, List<int> rawData)
-    : super(MessageType.presetCount, rawData);
+  PresetOccupancyMessage(this.slotStates, List<int> rawData)
+    : super(MessageType.presetOccupancy, rawData);
+}
+
+/// Runtime and front-panel lock state returned by command 0x2c.
+/// The six bytes are preserved without assigning unverified bit meanings.
+class RuntimeStatusMessage extends ProtocolMessage {
+  final List<int> statusBytes;
+
+  RuntimeStatusMessage(this.statusBytes, List<int> rawData)
+    : super(MessageType.runtimeStatus, rawData);
 }
 
 /// Keepalive/meter message (cmd 0x40 response with profile channel levels)
@@ -86,6 +107,18 @@ class UnknownMessage extends ProtocolMessage {
 }
 
 class ProtocolService {
+  final DeviceProfile profile;
+
+  ProtocolService({this.profile = DeviceProfiles.dsp408});
+
+  void _requireControlWrites() {
+    if (!profile.controlWritesValidated) {
+      throw UnsupportedError(
+        '${profile.displayName} is decode-only; control writes are not validated',
+      );
+    }
+  }
+
   /// Decode IEEE 754 half-precision (float16) from 2 bytes in little-endian
   static double decodeFloat16(int low, int high) {
     final value = low | (high << 8);
@@ -116,16 +149,25 @@ class ProtocolService {
 
   /// Parse channel meter levels from keepalive response data
   /// Each channel is 3 bytes: [float16_low, float16_high, peak_byte]
-  static List<double> parseMeterLevels(List<int> data) {
-    final meterCount = DeviceProfiles.dsp408.allChannels.length;
+  static List<double> parseMeterLevels(
+    List<int> data, {
+    DeviceProfile profile = DeviceProfiles.dsp408,
+  }) {
+    final meterCount = profile.meterRecordCount;
     final levels = <double>[];
-    // Data starts at byte 6 (after 10 02 01 00 27 40)
-    if (data.length < 6 + meterCount * 3) {
-      return List.filled(meterCount, 0.0);
+    final footerIndex = protocolFooterIndex(data);
+    // Data starts at byte 6. Every complete 3-byte record must end before the
+    // length-addressed footer; a short frame must never reinterpret 10 03 as
+    // float bytes.
+    if (data.length <= 5 || data[5] != 0x40 || footerIndex == null) {
+      return List.filled(profile.allChannels.length, 0.0);
     }
 
-    for (int ch = 0; ch < meterCount; ch++) {
-      final offset = 6 + ch * 3;
+    for (final record in profile.meterRecordIndexes) {
+      final offset = 6 + record * 3;
+      if (record < 0 || record >= meterCount || offset + 3 > footerIndex) {
+        return List.filled(profile.allChannels.length, 0.0);
+      }
       final linear = decodeFloat16(data[offset], data[offset + 1]);
       // DSP returns 0xFF 0xFF (NaN) for channels during PEQ recalculation
       levels.add(linear.isFinite ? linear : 0.0);
@@ -171,6 +213,7 @@ class ProtocolService {
 
   /// Build gain command
   List<int> buildGainCommand(String channelLabel, double dB) {
+    _requireControlWrites();
     final quantizedDb = quantizeGain(dB);
     final value = gainDbToValue(quantizedDb);
     final valueLow = value & 0xFF;
@@ -190,6 +233,7 @@ class ProtocolService {
 
   /// Build mute command
   List<int> buildMuteCommand(String channelLabel, bool mute) {
+    _requireControlWrites();
     final channel = DeviceProfiles.dsp408.channelIndex(channelLabel);
     if (channel == null) {
       throw ArgumentError('Invalid channel label: $channelLabel');
@@ -205,6 +249,7 @@ class ProtocolService {
   /// Protocol: `10 02 00 01 03 36 [channel] [phase] 10 03 [checksum]`
   /// Phase: 0x00 = normal, 0x01 = inverted.
   List<int> buildPhaseCommand(String channelLabel, bool inverted) {
+    _requireControlWrites();
     final channel = DeviceProfiles.dsp408.channelIndex(channelLabel);
     if (channel == null) {
       throw ArgumentError('Invalid channel label: $channelLabel');
@@ -232,6 +277,7 @@ class ProtocolService {
   /// Band: 0x00-0x1E (0-30, 20Hz-20kHz)
   /// Value: 0x00-0xF0 (0-240, -12.0 to +12.0 dB)
   List<int> buildGeqBandCommand(String channel, int bandIndex, double dB) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null) throw ArgumentError('Invalid GEQ channel: $channel');
     if (!DeviceProfiles.dsp408.inputChannels.contains(channel)) {
@@ -251,6 +297,7 @@ class ProtocolService {
   ///
   /// Protocol: `10 02 00 01 03 49 [channel] [bypass] 10 03 [checksum]`
   List<int> buildGeqBypassCommand(String channel, bool bypass) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null) throw ArgumentError('Invalid GEQ channel: $channel');
     if (!DeviceProfiles.dsp408.inputChannels.contains(channel)) {
@@ -268,6 +315,7 @@ class ProtocolService {
   /// Output byte: 0x04 = Out 1, ..., 0x0b = Out 8
   /// Input bitmask: 0x01 = In A, 0x02 = In B, 0x04 = In C, 0x08 = In D
   List<int> buildMatrixRoutingCommand(String output, int inputBitmask) {
+    _requireControlWrites();
     final outputByte = DeviceProfiles.dsp408.channelIndex(output);
     if (outputByte == null) {
       throw ArgumentError('Invalid output label: $output');
@@ -285,6 +333,7 @@ class ProtocolService {
   /// Protocol: `10 02 00 01 05 41 [output] [input] [gain_lo] [gain_hi] 10 03 [checksum]`
   /// Gain encoding matches channel gain: -60.0..0.0 dB.
   List<int> buildMatrixGainCommand(String output, String input, double dB) {
+    _requireControlWrites();
     final outputByte = DeviceProfiles.dsp408.channelIndex(output);
     final inputByte = DeviceProfiles.dsp408.channelIndex(input);
     if (outputByte == null ||
@@ -407,6 +456,7 @@ class ProtocolService {
     required int type,
     required bool bypass,
   }) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null) throw ArgumentError('Invalid PEQ channel: $channel');
 
@@ -437,6 +487,7 @@ class ProtocolService {
   ///
   /// Protocol: `10 02 00 01 05 32 [ch] [freq_lo] [freq_hi] [slope] 10 03 [chk]`
   List<int> buildHiPassCommand(String channel, int freqRaw, int slope) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null) throw ArgumentError('Invalid channel: $channel');
 
@@ -461,6 +512,7 @@ class ProtocolService {
   ///
   /// Protocol: `10 02 00 01 0a 3d [channel] [8 ASCII bytes] 10 03 [checksum]`
   List<int> buildChannelNameCommand(String channelLabel, String name) {
+    _requireControlWrites();
     final channel = DeviceProfiles.dsp408.channelIndex(channelLabel);
     if (channel == null) {
       throw ArgumentError('Invalid channel label: $channelLabel');
@@ -501,6 +553,7 @@ class ProtocolService {
     required int holdMs,
     required int releaseMs,
   }) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null || !DeviceProfiles.dsp408.inputChannels.contains(channel)) {
       throw ArgumentError('Invalid gate input channel: $channel');
@@ -569,6 +622,7 @@ class ProtocolService {
     required int attackMs,
     required int releaseMs,
   }) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null || !DeviceProfiles.dsp408.outputChannels.contains(channel)) {
       throw ArgumentError('Invalid compressor output channel: $channel');
@@ -611,6 +665,7 @@ class ProtocolService {
     required int attackMs,
     required int releaseMs,
   }) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null || !DeviceProfiles.dsp408.outputChannels.contains(channel)) {
       throw ArgumentError('Invalid limiter output channel: $channel');
@@ -644,6 +699,7 @@ class ProtocolService {
 
   /// Build delay command (cmd 0x38)
   List<int> buildDelayCommand(String channel, double ms) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null) throw ArgumentError('Invalid delay channel: $channel');
     final raw = delayMsToRaw(ms);
@@ -662,6 +718,7 @@ class ProtocolService {
 
   /// Build delay display-unit command (cmd 0x15): 0=ms, 1=m, 2=ft.
   List<int> buildDelayUnitCommand(int unit) {
+    _requireControlWrites();
     final dataBytes = [0x00, 0x01, 0x02, 0x15, unit.clamp(0, 2)];
     final checksum = calculateChecksum(dataBytes);
     return [0x10, 0x02, ...dataBytes, 0x10, 0x03, checksum];
@@ -680,6 +737,7 @@ class ProtocolService {
   /// For sine wave, frequencyIndex follows the 31 GEQ center frequencies
   /// (`0x00`=20Hz, `0x11`=1kHz, `0x1e`=20kHz). Other sources use index 0.
   List<int> buildTestToneCommand(int source, {int frequencyIndex = 0}) {
+    _requireControlWrites();
     final dataBytes = [
       0x00,
       0x01,
@@ -696,6 +754,7 @@ class ProtocolService {
   ///
   /// Protocol: `10 02 00 01 05 31 [ch] [freq_lo] [freq_hi] [slope] 10 03 [chk]`
   List<int> buildLoPassCommand(String channel, int freqRaw, int slope) {
+    _requireControlWrites();
     final ch = DeviceProfiles.dsp408.channelIndex(channel);
     if (ch == null) throw ArgumentError('Invalid channel: $channel');
 
@@ -728,16 +787,8 @@ class ProtocolService {
     }
 
     try {
-      // Find footer (10 03)
-      int footerIndex = -1;
-      for (int i = 0; i < data.length - 1; i++) {
-        if (data[i] == 0x10 && data[i + 1] == 0x03) {
-          footerIndex = i;
-          break;
-        }
-      }
-
-      if (footerIndex == -1) return null;
+      final footerIndex = protocolFooterIndex(data);
+      if (footerIndex == null || !protocolChecksumIsValid(data)) return null;
 
       // Extract command and data payload
       final isResponse = data[2] == 0x01;
@@ -748,15 +799,25 @@ class ProtocolService {
 
       // Keepalive / meter response
       if (cmdByte == 0x40) {
-        final levels = parseMeterLevels(data);
+        final levels = parseMeterLevels(data, profile: profile);
         return KeepaliveMessage(levels, data);
       }
 
       // Device info
       if (cmdByte == 0x13 && data.length > 10) {
-        final nameBytes = data.sublist(7, footerIndex);
+        final nameBytes = data.sublist(6, footerIndex);
         final deviceName = String.fromCharCodes(nameBytes).trim();
         return DeviceInfoMessage(deviceName, data);
+      }
+
+      // Active preset code: 0=F00, 1..20=U01..U20.
+      if (cmdByte == 0x14 && dataByte != null) {
+        return ActivePresetMessage(dataByte, data);
+      }
+
+      // One state byte per preset slot (20 bytes on DSP 204/408)
+      if (cmdByte == 0x22) {
+        return PresetOccupancyMessage(data.sublist(6, footerIndex), data);
       }
 
       // Preset data
@@ -767,10 +828,9 @@ class ProtocolService {
         return PresetMessage(presetNum, presetName, data);
       }
 
-      // Preset count
-      if (cmdByte == 0x2c && data.length > 7) {
-        final count = data[7];
-        return PresetCountMessage(count, data);
+      // Runtime/front-panel lock state. Do not reinterpret it as preset count.
+      if (cmdByte == 0x2c) {
+        return RuntimeStatusMessage(data.sublist(6, footerIndex), data);
       }
 
       // Channel config chunk (cmd 0x24)

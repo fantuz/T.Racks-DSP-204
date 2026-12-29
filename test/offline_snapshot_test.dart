@@ -47,6 +47,7 @@ void main() {
     source.setTestTone(source: 3, frequencyIndex: 17);
 
     final snapshot = source.exportOfflineSnapshot();
+    (snapshot['matrixGains'] as Map<String, double>)['Out 9:In A'] = -12.0;
     target.applyOfflineSnapshot(snapshot);
 
     expect(target.hasLocalChanges, isTrue);
@@ -55,6 +56,7 @@ void main() {
     expect(target.getInputPhase('In A'), isTrue);
     expect(target.getMatrixEnabled('Out 1', 'In A'), isTrue);
     expect(target.getMatrixGain('Out 1', 'In A'), -6.0);
+    expect(target.getMatrixGain('Out 9', 'In A'), 0.0);
     expect(target.getGeqBand('In A', 0), 2.5);
     expect(target.getGeqBypass('In A'), isTrue);
 
@@ -74,6 +76,16 @@ void main() {
     expect(target.delayUnit, 1);
     expect(target.testTone.source, 3);
     expect(target.testTone.frequencyIndex, 17);
+
+    final malformed = target.exportOfflineSnapshot();
+    // JSON-decoded malformed snapshots are dynamically typed; replace the
+    // map with one whose bad field is a string to exercise the parser.
+    malformed['matrixGains'] = <String, Object?>{
+      ...(malformed['matrixGains'] as Map<String, double>),
+      'Out 1:In A': 'not-a-number',
+    };
+    target.applyOfflineSnapshot(malformed);
+    expect(target.getMatrixGain('Out 1', 'In A'), -6.0);
 
     source.dispose();
     target.dispose();

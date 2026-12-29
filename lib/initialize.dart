@@ -1,20 +1,22 @@
 // DSP408 Initialization Module
 //
 // Handles the automatic startup sequence when connecting to the DSP408 device.
-// This sequence retrieves device information, preset count, all preset names,
-// the current active preset, and the full channel configuration state.
+// This sequence retrieves device information, runtime/lock state, preset slot
+// occupancy, all preset names, the active preset and full configuration state.
 
 import 'package:flutter/foundation.dart';
 
 import 'devices/t_racks408/load_preset.dart';
 import 'devices/t_racks408/protocol.dart';
 import 'devices/t_racks408/providers/device_provider.dart';
+import 'devices/t_racks408/services/protocol_frame_decoder.dart';
 
 class DSPInitializer extends ChangeNotifier {
   // Command queue for automated preset retrieval
   final List<List<int>> _commandQueue = [];
   int _currentCommandIndex = 0;
   bool _waitingForResponse = false;
+  ProtocolResponseMatcher? _responseMatcher;
 
   // Preset storage
   final Map<int, String> _presets = {};
@@ -32,35 +34,15 @@ class DSPInitializer extends ChangeNotifier {
     _commandQueue.addAll([
       TRacksProto.handshakeCommand, // Handshake
       TRacksProto.requestDeviceInfo, // Get device info
-      TRacksProto.requestAllPresetsCommand, // Request all presets
-      [
-        0x10,
-        0x02,
-        0x00,
-        0x01,
-        0x01,
-        0x22,
-        0x10,
-        0x03,
-        0x23,
-      ], // Unknown Loading Command - TODO: Figure this out
-      [
-        0x10,
-        0x02,
-        0x00,
-        0x01,
-        0x01,
-        0x14,
-        0x10,
-        0x03,
-        0x15,
-      ], // Unknown Loading Command - TODO: Figure this out
+      TRacksProto.requestRuntimeStatusCommand,
+      TRacksProto.requestPresetOccupancyCommand,
+      TRacksProto.requestActivePresetCommand,
       // Load all 20 presets.
       ...TRacksProto.loadAllPresetsCommands,
       // Channel config dump (cmd 0x27, sub-indices 0x00-0x1C → triggers 0x24 responses)
       ...TRacksProto.configDumpCommands,
       // Status queries before keepalive begins
-      ...TRacksProto.statusQueryCommands,
+      ...TRacksProto.pingCommands,
     ]);
   }
 
@@ -80,6 +62,7 @@ class DSPInitializer extends ChangeNotifier {
   void reset() {
     _currentCommandIndex = 0;
     _waitingForResponse = false;
+    _responseMatcher = null;
     _presets.clear();
     _configParser.reset();
   }
@@ -94,8 +77,9 @@ class DSPInitializer extends ChangeNotifier {
   }
 
   /// Mark that a command was sent and we're waiting for response
-  void markCommandSent() {
+  void markCommandSent(List<int> command) {
     _waitingForResponse = true;
+    _responseMatcher = ProtocolResponseMatcher.forRequest(command);
   }
 
   /// Check if initialization is complete
@@ -131,16 +115,8 @@ class DSPInitializer extends ChangeNotifier {
     if (data.length < 6 || data[0] != 0x10 || data[1] != 0x02) return;
 
     try {
-      // Find footer (10 03)
-      int footerIndex = -1;
-      for (int i = 0; i < data.length - 1; i++) {
-        if (data[i] == 0x10 && data[i + 1] == 0x03) {
-          footerIndex = i;
-          break;
-        }
-      }
-
-      if (footerIndex == -1) return;
+      final footerIndex = protocolFooterIndex(data);
+      if (footerIndex == null) return;
 
       // Extract command and data payload
       final isResponse = data[2] == 0x01;
@@ -165,12 +141,22 @@ class DSPInitializer extends ChangeNotifier {
     }
   }
 
-  /// Process startup commands received by the DSP.
-  void processStartupResponse() {
-    // Mark it as received and increment the command index.
-    // This is internal sequence control, not a data change that needs UI updates
+  /// Advance only when [data] matches the command currently in flight.
+  ///
+  /// Unsolicited meters or another complete frame in the same TCP callback must
+  /// not skip an initialization command.
+  bool processStartupResponse(List<int> data) {
+    if (!_waitingForResponse || data.length <= 5 || data[2] != 0x01) {
+      return false;
+    }
+    final matcher = _responseMatcher;
+    if (matcher == null || !matcher.matches(data)) {
+      return false;
+    }
     _waitingForResponse = false;
+    _responseMatcher = null;
     _currentCommandIndex++;
+    return true;
   }
 
   /// Send the next command in the initialization sequence
@@ -211,7 +197,7 @@ class DSPInitializer extends ChangeNotifier {
 
     // Send the command and mark as sent
     sendToSocket(command);
-    markCommandSent();
+    markCommandSent(command);
 
     return SendCommandResult.sent;
   }

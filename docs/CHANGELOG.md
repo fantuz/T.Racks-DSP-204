@@ -28,6 +28,17 @@
 - Moved protocol and capture documentation under `docs/`.
 
 ### Fixed
+- Hardened TCP response correlation with endpoint, reply-shape and page/slot
+  checks, bounded generic-ACK quiescence, fail-closed duplicate handling and
+  session-safe delayed writes/disconnect completion.
+- Enforced the DSP204 decode-only boundary across all public control and preset
+  write builders and the DSP408 provider's high-level Load/Save entry points.
+- Prevented short meter frames from consuming footer bytes and malformed
+  offline matrix values from replacing valid state.
+- Prevented preset transitions and gain debounce from silently clearing
+  unrelated queued controls; pending work now requires explicit reconnect.
+- Rejected empty configuration-page replies and documented the hardened
+  internal framed-stream, message and queue APIs.
 - Fixed Gate, Compressor, Limiter, and Delay tabs so they load current/preset config instead of starting from defaults.
 - Fixed DSP408 output config offsets for Compressor, Limiter, and Delay parsing.
 - Fixed DSP408 output PEQ config parsing so the 9 output bands start at the correct offset.

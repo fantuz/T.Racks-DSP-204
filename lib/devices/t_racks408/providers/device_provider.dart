@@ -223,7 +223,7 @@ class DeviceProvider extends ChangeNotifier {
   final SocketService _socketService;
   final ProtocolService _protocolService;
 
-  StreamSubscription<List<int>>? _dataSubscription;
+  StreamSubscription<SocketDataFrame>? _dataSubscription;
 
   // Device state
   final Map<int, String> _presets = {};
@@ -467,16 +467,19 @@ class DeviceProvider extends ChangeNotifier {
     if (!_socketService.isConnected) return;
 
     final key = '$channel:$bandIndex';
+    final sessionEpoch = _socketService.sessionEpoch;
     _pendingGeq[key] = quantized;
-    if (!_geqTimers.containsKey(key)) {
-      _geqTimers[key] = Timer(const Duration(milliseconds: 50), () {
-        _geqTimers.remove(key);
-        final pending = _pendingGeq.remove(key);
-        if (pending != null) {
-          _sendGeqBandCommand(channel, bandIndex, pending);
-        }
-      });
-    }
+    _geqTimers.remove(key)?.cancel();
+    _geqTimers[key] = Timer(const Duration(milliseconds: 50), () {
+      _geqTimers.remove(key);
+      final pending = _pendingGeq.remove(key);
+      if (pending == null ||
+          !_socketService.isConnected ||
+          _socketService.sessionEpoch != sessionEpoch) {
+        return;
+      }
+      _sendGeqBandCommand(channel, bandIndex, pending);
+    });
   }
 
   /// Send the actual GEQ band command to the device
@@ -583,25 +586,28 @@ class DeviceProvider extends ChangeNotifier {
     if (!_socketService.isConnected) return;
 
     final key = 'peq:$channel:$band';
+    final sessionEpoch = _socketService.sessionEpoch;
     _pendingPeq[key] = b.copy();
-    if (!_peqTimers.containsKey(key)) {
-      _peqTimers[key] = Timer(const Duration(milliseconds: 50), () {
-        _peqTimers.remove(key);
-        final pending = _pendingPeq.remove(key);
-        if (pending != null) {
-          final command = _protocolService.buildPeqBandCommand(
-            channel,
-            band,
-            gainDb: pending.gainDb,
-            freqRaw: pending.freqRaw,
-            qRaw: pending.qRaw,
-            type: pending.type,
-            bypass: pending.bypass,
-          );
-          _socketService.enqueue(command);
-        }
-      });
-    }
+    _peqTimers.remove(key)?.cancel();
+    _peqTimers[key] = Timer(const Duration(milliseconds: 50), () {
+      _peqTimers.remove(key);
+      final pending = _pendingPeq.remove(key);
+      if (pending == null ||
+          !_socketService.isConnected ||
+          _socketService.sessionEpoch != sessionEpoch) {
+        return;
+      }
+      final command = _protocolService.buildPeqBandCommand(
+        channel,
+        band,
+        gainDb: pending.gainDb,
+        freqRaw: pending.freqRaw,
+        qRaw: pending.qRaw,
+        type: pending.type,
+        bypass: pending.bypass,
+      );
+      _socketService.enqueue(command);
+    });
   }
 
   /// Set Hi Pass filter and send to device
@@ -820,7 +826,7 @@ class DeviceProvider extends ChangeNotifier {
     _applyBoolMap(_inputPhase, snapshot['inputPhase']);
     _applyBoolMap(_outputPhase, snapshot['outputPhase']);
     _applyIntMap(_matrixRouting, snapshot['matrixRouting'], 0, 15);
-    _applyDoubleMap(_matrixGains, snapshot['matrixGains'], -60.0, 0.0);
+    _applyMatrixGainMap(snapshot['matrixGains']);
     _applyBoolMap(_geqBypass, snapshot['geqBypass']);
 
     for (final entry in _asMap(snapshot['aliases']).entries) {
@@ -1033,6 +1039,24 @@ class DeviceProvider extends ChangeNotifier {
     }
   }
 
+  void _applyMatrixGainMap(Object? source) {
+    for (final entry in _asMap(source).entries) {
+      final separator = entry.key.indexOf(':');
+      if (separator <= 0 || separator == entry.key.length - 1) continue;
+
+      final output = entry.key.substring(0, separator);
+      final input = entry.key.substring(separator + 1);
+      if (!profile.outputChannels.contains(output) ||
+          !profile.inputChannels.contains(input)) {
+        continue;
+      }
+      if (entry.value is! num) continue;
+      _matrixGains[entry.key] = (entry.value as num)
+          .clamp(-60.0, 0.0)
+          .toDouble();
+    }
+  }
+
   void _applyBoolMap(Map<String, bool> target, Object? source) {
     for (final entry in _asMap(source).entries) {
       final value = _bool(entry.value);
@@ -1207,7 +1231,11 @@ class DeviceProvider extends ChangeNotifier {
 
   DeviceProvider(this._socketService, this._protocolService) {
     // Listen to socket data stream
-    _dataSubscription = _socketService.dataStream.listen(_handleIncomingData);
+    _dataSubscription = _socketService.sessionDataStream.listen((event) {
+      if (event.sessionEpoch == _socketService.sessionEpoch) {
+        _handleIncomingData(event.data);
+      }
+    });
   }
 
   /// Handle incoming data from socket
@@ -1217,8 +1245,8 @@ class DeviceProvider extends ChangeNotifier {
     if (message is PresetMessage) {
       _presets[message.index] = message.name;
       notifyListeners();
-    } else if (message is CurrentPresetMessage) {
-      _currentPreset = message.name;
+    } else if (message is ActivePresetMessage) {
+      _currentPreset = message.label;
       notifyListeners();
     } else if (message is KeepaliveMessage) {
       // Only rebuild if meter levels changed meaningfully (avoid constant redraws)
@@ -1295,24 +1323,33 @@ class DeviceProvider extends ChangeNotifier {
     if (!_socketService.isConnected) return;
 
     // Store the latest value; start a timer if one isn't already running
+    final sessionEpoch = _socketService.sessionEpoch;
     _pendingGain[channel] = dB;
-    if (!_gainTimers.containsKey(channel)) {
-      _gainTimers[channel] = Timer(const Duration(milliseconds: 50), () {
-        _gainTimers.remove(channel);
-        final pending = _pendingGain.remove(channel);
-        if (pending != null) {
-          _sendGainCommand(channel, pending);
-        }
-      });
-    }
+    _gainTimers.remove(channel)?.cancel();
+    _gainTimers[channel] = Timer(const Duration(milliseconds: 50), () {
+      _gainTimers.remove(channel);
+      final pending = _pendingGain.remove(channel);
+      if (pending == null ||
+          !_socketService.isConnected ||
+          _socketService.sessionEpoch != sessionEpoch) {
+        return;
+      }
+      _sendGainCommand(channel, pending);
+    });
   }
 
   /// Send the actual gain command to the device
   void _sendGainCommand(String channel, double dB) {
-    // Clear stale gain commands — only the latest value matters
-    _socketService.clearQueue();
     final command = _protocolService.buildGainCommand(channel, dB);
-    _socketService.enqueueAll([command, command]);
+    final channelIndex = profile.channelIndex(channel);
+    if (channelIndex == null) return;
+    _socketService.replaceQueuedWhere(
+      (queued) =>
+          queued.length > 6 &&
+          queued[5] == 0x34 &&
+          queued[6] == channelIndex,
+      [command, command],
+    );
   }
 
   /// Toggle mute for a channel

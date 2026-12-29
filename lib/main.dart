@@ -710,7 +710,8 @@ class _MyHomePageState extends State<MyHomePage> {
                                 const SizedBox(width: 8),
                                 ElevatedButton(
                                   onPressed:
-                                      connectionProvider.isSocketConnected
+                                      connectionProvider.isSocketConnected ||
+                                          connectionProvider.isLoading
                                       ? null
                                       : _connect,
                                   child: const Text('Connect'),
@@ -718,7 +719,8 @@ class _MyHomePageState extends State<MyHomePage> {
                                 const SizedBox(width: 4),
                                 ElevatedButton(
                                   onPressed:
-                                      connectionProvider.isSocketConnected
+                                      connectionProvider.isSocketConnected ||
+                                          connectionProvider.isLoading
                                       ? _disconnect
                                       : null,
                                   child: const Text('Disconnect'),
