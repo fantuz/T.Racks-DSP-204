@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:dsp/devices/t_racks408/device_profile.dart';
 import 'package:dsp/devices/t_racks408/providers/connection_provider.dart';
 import 'package:dsp/devices/t_racks408/services/protocol_frame_decoder.dart';
 import 'package:dsp/devices/t_racks408/services/protocol_service.dart';
@@ -148,7 +149,83 @@ Future<void> _expectQueuedGuardBlocksPreset({required bool save}) async {
   }
 }
 
+Future<void> _expectDsp204PresetWriteRejected({required bool save}) async {
+  final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  final accepted = Completer<Socket>();
+  final serverSubscription = server.listen(accepted.complete);
+  final socket = SocketService();
+  final provider = ConnectionProvider(
+    socket,
+    ProtocolService(profile: DeviceProfiles.dsp204),
+  );
+  final commands = <int>[];
+
+  await provider.connect(InternetAddress.loopbackIPv4.address, server.port);
+  final peer = await accepted.future;
+  final decoder = ProtocolFrameDecoder();
+  final peerSubscription = peer.listen((bytes) {
+    for (final frame in decoder.add(bytes)) {
+      commands.add(frame[5]);
+      peer.add(_responseForRequest(frame));
+    }
+  });
+
+  try {
+    await _waitUntil(
+      () => provider.isSocketConnected && !provider.isLoading,
+      timeout: const Duration(seconds: 12),
+    );
+    final sessionEpoch = socket.sessionEpoch;
+    final presetCommandsBefore = commands
+        .where((command) => command == 0x20 || command == 0x21 || command == 0x26)
+        .length;
+
+    if (save) {
+      provider.savePreset(0, 'Blocked');
+    } else {
+      provider.loadPreset(0);
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 700));
+
+    expect(socket.isConnected, isTrue);
+    expect(socket.sessionEpoch, sessionEpoch);
+    expect(provider.isLoading, isFalse);
+    expect(
+      commands
+          .where(
+            (command) =>
+                command == 0x20 || command == 0x21 || command == 0x26,
+          )
+          .length,
+      presetCommandsBefore,
+    );
+    expect(
+      provider.exportDebugLogText(includeTimestamps: false),
+      contains(
+        'Preset operation rejected: t.racks DSP 204 is decode-only in this '
+        'DSP408 provider',
+      ),
+    );
+  } finally {
+    await provider.disconnect();
+    provider.dispose();
+    socket.dispose();
+    await peerSubscription.cancel();
+    await peer.close();
+    await serverSubscription.cancel();
+    await server.close();
+  }
+}
+
 void main() {
+  test('DSP204 provider preset load emits no preset write', () async {
+    await _expectDsp204PresetWriteRejected(save: false);
+  });
+
+  test('DSP204 provider preset save emits no preset write', () async {
+    await _expectDsp204PresetWriteRejected(save: true);
+  });
+
   test('provider rejects overlapping connection attempts', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final accepted = Completer<Socket>();

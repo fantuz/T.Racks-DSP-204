@@ -106,7 +106,10 @@ DSP 204 safety tests additionally cover:
 - stale asynchronous disconnect completions cannot overwrite a replacement
   connection, including overlapping disconnect calls;
 - the DSP204 decode-only flag rejects every public parameter and preset-write
-  builder while leaving read-only diagnostics available;
+  builder while leaving read-only diagnostics available; the DSP408
+  `ConnectionProvider` also rejects DSP204 Load/Save before queue or loading
+  state changes, so injecting a DSP204 protocol service cannot bypass that
+  boundary;
 - explicit DSP204 meter mapping from records 0/1 and 4..7 to its six visible
   input/output channels, without exposing the provisional dynamics records or
   consuming a short frame's `10 03` footer as meter bytes;

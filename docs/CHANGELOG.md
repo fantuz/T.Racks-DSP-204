@@ -32,7 +32,7 @@
   checks, bounded generic-ACK quiescence, fail-closed duplicate handling and
   session-safe delayed writes/disconnect completion.
 - Enforced the DSP204 decode-only boundary across all public control and preset
-  write builders.
+  write builders and the DSP408 provider's high-level Load/Save entry points.
 - Prevented short meter frames from consuming footer bytes and malformed
   offline matrix values from replacing valid state.
 - Prevented preset transitions and gain debounce from silently clearing

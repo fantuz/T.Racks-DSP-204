@@ -354,6 +354,7 @@ class ConnectionProvider extends ChangeNotifier {
   /// (load cmd + config dump + ping queries), then restarts keepalive.
   void loadPreset(int presetIndex) {
     if (!_socketService.isConnected || _isLoading) return;
+    if (!_canWritePresets()) return;
     final epoch = _beginOperation();
 
     if (!_socketService.stopQueue()) {
@@ -372,7 +373,10 @@ class ConnectionProvider extends ChangeNotifier {
     notifyListeners();
 
     // Build command sequence and reset state
-    _presetLoadQueue = ChannelConfigParser.buildLoadPresetSequence(presetIndex);
+    _presetLoadQueue = ChannelConfigParser.buildLoadPresetSequence(
+      presetIndex,
+      profile: _protocolService.profile,
+    );
     _presetLoadIndex = 0;
     _presetLoadWaiting = false;
     _presetResponseMatcher = null;
@@ -388,6 +392,7 @@ class ConnectionProvider extends ChangeNotifier {
   /// then restarts keepalive.
   void savePreset(int presetIndex, String presetName) {
     if (!_socketService.isConnected || _isLoading) return;
+    if (!_canWritePresets()) return;
     final epoch = _beginOperation();
 
     if (!_socketService.stopQueue()) {
@@ -409,6 +414,7 @@ class ConnectionProvider extends ChangeNotifier {
     _presetLoadQueue = ChannelConfigParser.buildStorePresetSequence(
       presetIndex,
       presetName,
+      profile: _protocolService.profile,
     );
     _presetLoadIndex = 0;
     _presetLoadWaiting = false;
@@ -417,6 +423,21 @@ class ConnectionProvider extends ChangeNotifier {
 
     // Send first command
     _sendNextPresetLoadCommand(epoch);
+  }
+
+  bool _canWritePresets() {
+    final serviceProfile = _protocolService.profile;
+    if (serviceProfile.id == profile.id &&
+        serviceProfile.controlWritesValidated) {
+      return true;
+    }
+
+    _addMessage(
+      'Preset operation rejected: ${serviceProfile.displayName} is '
+      'decode-only in this DSP408 provider',
+    );
+    notifyListeners();
+    return false;
   }
 
   /// Send the next command in the preset loading sequence
