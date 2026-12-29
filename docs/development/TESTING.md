@@ -10,6 +10,30 @@ flutter test
 flutter build windows
 ```
 
+## Internal API compatibility notes
+
+This protocol-hardening branch intentionally changes several internal Dart
+interfaces. Consumers must migrate as follows:
+
+- `SocketService.dataStream` emits one complete, checksum-valid protocol frame
+  at a time, not arbitrary TCP callback chunks. Session-sensitive consumers
+  should use `sessionDataStream`, whose `SocketDataFrame` includes the socket
+  session epoch.
+- `enqueue`, `enqueueAll`, `startQueue` and `stopQueue` return `bool`; `false`
+  means the request was rejected or the transport failed closed. Offline
+  enqueue calls do not retain work for a future connection.
+- `replaceQueuedWhere` coalesces only explicitly selected queued commands and
+  preserves unrelated order. It never replaces the response already in flight.
+- `MessageType.currentPreset` / `CurrentPresetMessage` are replaced by
+  `activePreset` / `ActivePresetMessage`; `presetCount` /
+  `PresetCountMessage` are replaced by `presetOccupancy` /
+  `PresetOccupancyMessage`, with `RuntimeStatusMessage` representing `0x2c`.
+- `DSPInitializer.markCommandSent` now takes the sent frame and
+  `processStartupResponse` takes a complete response frame and returns whether
+  it advanced. `SendCommandResult` retains its four values, with
+  `notConnected` and send exceptions now treated as defined initialization
+  failures instead of implicit progress.
+
 Current protocol tests cover captured commands for:
 - gain
 - mute
@@ -66,13 +90,19 @@ DSP 204 safety tests additionally cover:
   `0x01` ACKs for both startup pings and preset operations;
 - request-specific response matching: source/destination, fixed/minimum reply
   shapes, and echoed config-page/preset-slot discriminators; malformed or
-  wrong-session replies cannot advance startup or preset work;
+  wrong-session replies cannot advance startup or preset work. A config reply
+  containing only command plus page is truncated; at least one data byte is
+  required;
 - bounded generic-ACK isolation: same-batch duplicates and delayed duplicates
   within the named 500 ms response-timeout-derived quiescence period fail
   closed, while consecutive generic writes wait for that boundary. ACKs after
   the boundary remain wire-indistinguishable and are a documented limitation;
 - offline queue rejection, empty queues at connect, and session-epoch guards
   for delayed gain, GEQ and PEQ writes across reconnect;
+- queue-to-preset transitions never silently discard queued controls: load and
+  save fail closed with an explicit reconnect/resynchronization requirement;
+- gain debounce removes only older same-channel gain writes and preserves the
+  order of unrelated queued phase, mute and other controls;
 - stale asynchronous disconnect completions cannot overwrite a replacement
   connection, including overlapping disconnect calls;
 - the DSP204 decode-only flag rejects every public parameter and preset-write

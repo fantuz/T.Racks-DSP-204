@@ -1340,10 +1340,16 @@ class DeviceProvider extends ChangeNotifier {
 
   /// Send the actual gain command to the device
   void _sendGainCommand(String channel, double dB) {
-    // Clear stale gain commands — only the latest value matters
-    _socketService.clearQueue();
     final command = _protocolService.buildGainCommand(channel, dB);
-    _socketService.enqueueAll([command, command]);
+    final channelIndex = profile.channelIndex(channel);
+    if (channelIndex == null) return;
+    _socketService.replaceQueuedWhere(
+      (queued) =>
+          queued.length > 6 &&
+          queued[5] == 0x34 &&
+          queued[6] == channelIndex,
+      [command, command],
+    );
   }
 
   /// Toggle mute for a channel

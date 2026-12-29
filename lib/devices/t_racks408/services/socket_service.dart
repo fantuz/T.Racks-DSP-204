@@ -252,6 +252,23 @@ class SocketService extends ChangeNotifier {
     return true;
   }
 
+  /// Replace queued commands selected by [matches] without disturbing any
+  /// unrelated command or the response already in flight.
+  ///
+  /// This is used by debounced controls whose latest value supersedes older
+  /// queued values for the same parameter. It deliberately does not perform a
+  /// global queue clear.
+  bool replaceQueuedWhere(
+    bool Function(List<int> command) matches,
+    List<List<int>> replacements,
+  ) {
+    if (!_isConnected || _socket == null) return false;
+    _commandQueue.removeWhere(matches);
+    _commandQueue.addAll(replacements);
+    _trySendNext();
+    return true;
+  }
+
   /// Clear all pending commands from the queue
   void clearQueue() {
     _commandQueue.clear();
@@ -259,9 +276,12 @@ class SocketService extends ChangeNotifier {
 
   /// Start the command queue with keepalive
   bool startQueue(List<int> keepaliveCommand) {
-    if (_responseWindow != null || _deferredDirectCommand != null) return false;
+    if (_responseWindow != null ||
+        _deferredDirectCommand != null ||
+        _commandQueue.isNotEmpty) {
+      return false;
+    }
     _queueTimer?.cancel();
-    _commandQueue.clear();
     _keepaliveCommand = keepaliveCommand;
     _resetKeepaliveTimer();
     return true;
@@ -269,11 +289,14 @@ class SocketService extends ChangeNotifier {
 
   /// Stop the command queue
   ///
-  /// Returns false after failing closed when a response is still pending. A
-  /// direct preset/load/save operation must reconnect rather than reuse that
-  /// ambiguous TCP session.
+  /// Returns false after failing closed when a response, deferred request or
+  /// queued command is still pending. A direct preset/load/save operation must
+  /// reconnect rather than reuse that ambiguous TCP session or silently drop
+  /// queued work.
   bool stopQueue() {
-    if ((_responseWindow != null || _deferredDirectCommand != null) &&
+    if ((_responseWindow != null ||
+            _deferredDirectCommand != null ||
+            _commandQueue.isNotEmpty) &&
         _isConnected) {
       final detached = _detachTransport();
       notifyListeners();
@@ -282,7 +305,6 @@ class SocketService extends ChangeNotifier {
     }
     _queueTimer?.cancel();
     _queueTimer = null;
-    _commandQueue.clear();
     _keepaliveCommand = null;
     _frameDecoder.reset();
     // A completed generic ACK can still be in its bounded quiescence period.

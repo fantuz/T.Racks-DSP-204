@@ -69,7 +69,9 @@ working live DSP 204 UI.
 
 Read-response correlation checks the device-to-host endpoints, checksum,
 known reply shape and opcode. Configuration (`0x24`) and preset-name (`0x29`)
-replies must also echo the requested page or slot. Generic `0x01` write ACKs
+replies must also echo the requested page or slot. A configuration reply must
+contain at least one data byte after its page; a bare command/page response is
+truncated and cannot advance startup. Generic `0x01` write ACKs
 contain no request identifier. Consecutive generic writes therefore use a
 named 500 ms quiescence period tied to the existing response timeout; duplicate
 ACKs in the same batch or during that period fail closed and require reconnect.
@@ -77,6 +79,10 @@ An ACK delayed beyond that boundary is not distinguishable on the wire from a
 fresh ACK. This is an explicit protocol limitation, not absolute correlation.
 Delayed gain/GEQ/PEQ UI writes are also session-epoch scoped and discarded on
 disconnect/reconnect, and commands cannot be queued while offline.
+Preset load/save also refuses to start if any control remains queued; the
+transport fails closed and requires reconnect/resynchronization instead of
+silently dropping that control. Debounced gain updates replace only older gain
+writes for the same channel and preserve unrelated queued controls.
 
 ## Online-first plan
 

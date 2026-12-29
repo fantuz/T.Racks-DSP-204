@@ -156,6 +156,7 @@ void main() {
       (TRacks204Protocol.activePreset(), _response(0x14)),
       (TRacks204Protocol.presetOccupancy(), _response(0x22, [0])),
       (TRacks204Protocol.runtimeStatus(), _response(0x2c, [0, 0])),
+      (TRacks204Protocol.configPage(0), _response(0x24, [0])),
       (TRacks204Protocol.meters(), _response(0x40, List.filled(6, 0))),
     ];
 

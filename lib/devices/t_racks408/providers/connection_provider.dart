@@ -358,7 +358,7 @@ class ConnectionProvider extends ChangeNotifier {
 
     if (!_socketService.stopQueue()) {
       _addMessage(
-        'Preset operation failed: pending DSP response; reconnect required',
+        'Preset operation failed: pending DSP work; reconnect required',
       );
       _isLoading = false;
       notifyListeners();
@@ -392,7 +392,7 @@ class ConnectionProvider extends ChangeNotifier {
 
     if (!_socketService.stopQueue()) {
       _addMessage(
-        'Preset operation failed: pending DSP response; reconnect required',
+        'Preset operation failed: pending DSP work; reconnect required',
       );
       _isLoading = false;
       notifyListeners();

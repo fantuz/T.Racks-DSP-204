@@ -51,7 +51,9 @@ bool _responseShapeIsValid(int command, List<int> response) {
     0x13 => payloadLength >= 2,
     0x14 => payloadLength == 2,
     0x22 => payloadLength == 21,
-    0x24 => payloadLength >= 2,
+    // Config reply: command + echoed page + at least one data byte. A bare
+    // command/page frame is truncated and must not advance synchronization.
+    0x24 => payloadLength >= 3,
     // Preset-name responses are slot byte plus a fixed 14-byte name.
     0x29 => payloadLength == 16,
     0x2c => payloadLength == 7,

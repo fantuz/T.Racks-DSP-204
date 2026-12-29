@@ -13,7 +13,7 @@ List<int> response(int command, [List<int>? payload]) {
         0x13 => 'DSP204 V0104P'.codeUnits,
         0x14 => <int>[0],
         0x22 => List<int>.filled(20, 0),
-        0x24 => <int>[0],
+        0x24 => <int>[0, 0],
         0x29 => <int>[0, ...'U01'.padRight(14).codeUnits],
         0x2c => List<int>.filled(6, 0),
         0x40 => List<int>.filled(38, 0),

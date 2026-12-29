@@ -37,7 +37,8 @@ void main() {
 
     expect(initializer.processStartupResponse(response(0x27)), isFalse);
     expect(initializer.processStartupResponse(response(0x24, [1])), isFalse);
-    expect(initializer.processStartupResponse(response(0x24, [0])), isTrue);
+    expect(initializer.processStartupResponse(response(0x24, [0])), isFalse);
+    expect(initializer.processStartupResponse(response(0x24, [0, 0])), isTrue);
   });
 
   test('preset-name response must match the requested slot', () {

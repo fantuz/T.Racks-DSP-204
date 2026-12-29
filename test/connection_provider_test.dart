@@ -29,7 +29,7 @@ List<int> _responseForRequest(List<int> request) {
         request.length > 6 ? request[6] : 0,
         ...'U01'.padRight(14).codeUnits,
       ],
-    0x24 => <int>[request.length > 6 ? request[6] : 0],
+    0x24 => <int>[request.length > 6 ? request[6] : 0, 0],
     _ => const <int>[],
   };
   return _response(expected, payload);
@@ -63,6 +63,88 @@ class _DelayedDisconnectSocketService extends SocketService {
     await super.disconnect();
     final gate = disconnectGate;
     if (gate != null) await gate.future;
+  }
+}
+
+Future<void> _expectQueuedGuardBlocksPreset({required bool save}) async {
+  final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  final peers = <Socket>[];
+  final secondAccepted = Completer<void>();
+  final subscriptions = <StreamSubscription<List<int>>>[];
+  final firstCommands = <int>[];
+  final secondCommands = <int>[];
+  final serverSubscription = server.listen((peer) {
+    peers.add(peer);
+    final index = peers.length - 1;
+    final decoder = ProtocolFrameDecoder();
+    subscriptions.add(
+      peer.listen(
+        (bytes) {
+          for (final frame in decoder.add(bytes)) {
+            final commands = index == 0 ? firstCommands : secondCommands;
+            commands.add(frame[5]);
+            if (index == 0) peer.add(_responseForRequest(frame));
+          }
+        },
+        onError: (_) {},
+      ),
+    );
+    if (index == 1) secondAccepted.complete();
+  });
+  final socket = SocketService();
+  final protocol = ProtocolService();
+  final provider = ConnectionProvider(socket, protocol);
+
+  try {
+    await provider.connect(InternetAddress.loopbackIPv4.address, server.port);
+    await _waitUntil(
+      () => provider.isSocketConnected && !provider.isLoading,
+      timeout: const Duration(seconds: 12),
+    );
+
+    // Initialization ends with a generic ACK, so its 500 ms quiescence guard
+    // is active. Queue a generic control write behind it, then request a
+    // preset transition. The queued control may not be silently discarded.
+    expect(
+      socket.enqueue(protocol.buildPhaseCommand('In A', true)),
+      isTrue,
+    );
+    if (save) {
+      provider.savePreset(0, 'Guarded');
+    } else {
+      provider.loadPreset(0);
+    }
+
+    expect(socket.isConnected, isFalse);
+    expect(provider.isLoading, isFalse);
+    expect(firstCommands.where((command) => command == 0x36), isEmpty);
+    expect(firstCommands.where((command) => command == 0x20), isEmpty);
+    expect(firstCommands.where((command) => command == 0x26), isEmpty);
+    expect(
+      provider.exportDebugLogText(includeTimestamps: false),
+      contains('pending DSP work; reconnect required'),
+    );
+
+    // Recovery is an explicit reconnect/resynchronization. No abandoned
+    // control or preset command may cross into the replacement session.
+    await provider.connect(InternetAddress.loopbackIPv4.address, server.port);
+    await secondAccepted.future.timeout(const Duration(seconds: 1));
+    await _waitUntil(() => secondCommands.isNotEmpty);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(secondCommands, [0x10]);
+    expect(provider.isLoading, isTrue);
+  } finally {
+    await provider.disconnect();
+    provider.dispose();
+    socket.dispose();
+    for (final subscription in subscriptions) {
+      await subscription.cancel();
+    }
+    for (final peer in peers) {
+      await peer.close();
+    }
+    await serverSubscription.cancel();
+    await server.close();
   }
 }
 
@@ -217,6 +299,54 @@ void main() {
       provider.dispose();
       socket.dispose();
       await peer.close();
+      await server.close();
+    }
+  });
+
+  test('29 command-and-page-only config replies cannot complete startup', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    final socket = SocketService();
+    final provider = ConnectionProvider(socket, ProtocolService());
+
+    await provider.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    final decoder = ProtocolFrameDecoder();
+    var configRequestCount = 0;
+    final peerSubscription = peer.listen((bytes) {
+      for (final frame in decoder.add(bytes)) {
+        if (frame[5] == 0x27) {
+          configRequestCount++;
+          if (configRequestCount == 1) {
+            for (var page = 0; page < 29; page++) {
+              peer.add(_response(0x24, [page]));
+            }
+          }
+        } else {
+          peer.add(_responseForRequest(frame));
+        }
+      }
+    });
+
+    try {
+      await _waitUntil(
+        () => !provider.isLoading,
+        timeout: const Duration(seconds: 8),
+      );
+      expect(configRequestCount, 1);
+      expect(provider.initProgress, lessThan(1));
+      expect(socket.isConnected, isFalse);
+      expect(
+        provider.connectionStatus,
+        'Initialization failed: response timeout',
+      );
+    } finally {
+      provider.dispose();
+      socket.dispose();
+      await peerSubscription.cancel();
+      await peer.close();
+      await serverSubscription.cancel();
       await server.close();
     }
   });
@@ -531,7 +661,7 @@ void main() {
     expect(presetRequestCount, 0);
     expect(
       provider.exportDebugLogText(includeTimestamps: false),
-      contains('pending DSP response; reconnect required'),
+      contains('pending DSP work; reconnect required'),
     );
     try {
       peer.add(_response(0x01));
@@ -548,5 +678,13 @@ void main() {
     await peer.close();
     await serverSubscription.cancel();
     await server.close();
+  });
+
+  test('queued guarded control makes preset load require reconnect', () async {
+    await _expectQueuedGuardBlocksPreset(save: false);
+  });
+
+  test('queued guarded control makes preset save require reconnect', () async {
+    await _expectQueuedGuardBlocksPreset(save: true);
   });
 }
