@@ -608,6 +608,51 @@ void main() {
     }
   });
 
+  test('queue-to-direct transition preserves generic ACK quiescence', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final serverSubscription = server.listen(accepted.complete);
+    final service = SocketService();
+
+    await service.connect(InternetAddress.loopbackIPv4.address, server.port);
+    final peer = await accepted.future;
+    final decoder = ProtocolFrameDecoder();
+    var pingCount = 0;
+    final firstPing = Completer<void>();
+    final directPing = Completer<void>();
+    final peerSubscription = peer.listen((bytes) {
+      for (final frame in decoder.add(bytes)) {
+        if (frame[5] != 0x12) continue;
+        pingCount++;
+        if (pingCount == 1) firstPing.complete();
+        if (pingCount == 2) directPing.complete();
+      }
+    });
+
+    try {
+      service.enqueue(TRacks204Protocol.ping());
+      await firstPing.future.timeout(const Duration(seconds: 1));
+      peer.add(response(0x01));
+      await peer.flush();
+
+      expect(service.stopQueue(), isTrue);
+      service.send(TRacks204Protocol.ping());
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(pingCount, 1);
+
+      await directPing.future.timeout(const Duration(seconds: 1));
+      expect(pingCount, 2);
+      peer.add(response(0x01));
+      await peer.flush();
+    } finally {
+      await service.disconnect();
+      await peerSubscription.cancel();
+      await peer.close();
+      await serverSubscription.cancel();
+      await server.close();
+    }
+  });
+
   test('a delayed generic ACK near the quiet-period boundary fails closed', () async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final accepted = Completer<Socket>();

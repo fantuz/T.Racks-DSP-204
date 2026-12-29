@@ -273,18 +273,21 @@ class SocketService extends ChangeNotifier {
   /// direct preset/load/save operation must reconnect rather than reuse that
   /// ambiguous TCP session.
   bool stopQueue() {
-    if ((_responseWindow != null ||
-            _deferredDirectCommand != null ||
-            _genericAckQuiescenceTimer != null) &&
+    if ((_responseWindow != null || _deferredDirectCommand != null) &&
         _isConnected) {
       final detached = _detachTransport();
       notifyListeners();
       unawaited(_closeDetachedTransport(detached));
       return false;
     }
-    _clearQueueState();
-    // Stopping the queue explicitly abandons any partial awaited reply. Clear
-    // it before a subsequent direct preset/load/save request can begin.
+    _queueTimer?.cancel();
+    _queueTimer = null;
+    _commandQueue.clear();
+    _keepaliveCommand = null;
+    _frameDecoder.reset();
+    // A completed generic ACK can still be in its bounded quiescence period.
+    // Preserve that guard: a subsequent direct generic preset command will be
+    // deferred until it expires instead of cancelling the safety boundary.
     return true;
   }
 

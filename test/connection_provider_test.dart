@@ -446,7 +446,7 @@ void main() {
     );
     holdPresetResponse = true;
     provider.loadPreset(0);
-    await presetRequest.future.timeout(const Duration(seconds: 1));
+    await presetRequest.future.timeout(const Duration(seconds: 2));
     final presetResponseProcessed = Completer<void>();
     void observePresetResponse() {
       final log = provider.exportDebugLogText(includeTimestamps: false);
